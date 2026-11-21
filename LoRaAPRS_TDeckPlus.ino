@@ -107,7 +107,15 @@ size_t inputLen = 0;
 
 static const uint8_t MAX_STATIONS = 50;
 static const uint8_t MAX_MESSAGES = 200;
-struct Station { char call[16]; double lat, lon; bool hasPos; uint32_t heardAt; uint32_t timestamp; } stations[MAX_STATIONS];
+struct Station {
+  char call[16];
+  double lat, lon;
+  bool hasPos;
+  uint32_t heardAt;
+  uint32_t timestamp;
+  char beaconText[100];
+  char statusText[100];
+} stations[MAX_STATIONS];
 uint8_t stationCount = 0;
 struct __attribute__((packed)) StoredStation {
   uint32_t marker;
@@ -177,6 +185,7 @@ uint32_t messageBeepSample = 0;
 uint8_t currentPage = 0;
 uint8_t stationSelection = 0, messageSelection = 0, settingsSelection = 0;
 uint8_t settingsMenuSelection = 0, detailsSelection = 0;
+bool stationDetailsOpen = false;
 bool uiDirty = true;
 bool displayAwake = true;
 bool displayInitialized = false;
@@ -341,6 +350,54 @@ bool extractPosition(const char *info, double &lat, double &lon) {
   return fabs(lat) <= 90 && fabs(lon) <= 180;
 }
 
+void copyTrimmedAprsText(const char *text, char *out, size_t capacity) {
+  if (!capacity) return;
+  while (*text == ' ') ++text;
+  size_t length = strlen(text);
+  while (length && (text[length - 1] == ' ' || text[length - 1] == '\r' || text[length - 1] == '\n')) --length;
+  if (length >= capacity) length = capacity - 1;
+  memcpy(out, text, length);
+  out[length] = 0;
+}
+
+void extractBeaconText(const char *info, char *out, size_t capacity) {
+  if (!capacity) return;
+  out[0] = 0;
+  double lat, lon;
+  if (!extractPosition(info, lat, lon)) return;
+  const char *position = info + 1;
+  if (info[0] == '/' || info[0] == '@') position += 7;
+  const char *text = position + 19; // Coordinates and symbol table/symbol code.
+  bool skippedExtension;
+  do {
+    skippedExtension = false;
+    if (strlen(text) >= 7 && isDigit(text[0]) && isDigit(text[1]) && isDigit(text[2]) &&
+        text[3] == '/' && isDigit(text[4]) && isDigit(text[5]) && isDigit(text[6])) {
+      text += 7; skippedExtension = true;
+    } else if (strlen(text) >= 9 && text[0] == '/' && text[1] == 'A' && text[2] == '=' &&
+               isDigit(text[3]) && isDigit(text[4]) && isDigit(text[5]) &&
+               isDigit(text[6]) && isDigit(text[7]) && isDigit(text[8])) {
+      text += 9; skippedExtension = true;
+    }
+  } while (skippedExtension);
+  copyTrimmedAprsText(text, out, capacity);
+}
+
+void extractStatusText(const char *info, char *out, size_t capacity) {
+  if (!capacity) return;
+  out[0] = 0;
+  if (info[0] != '>') return;
+  const char *text = info + 1;
+  size_t length = strlen(text);
+  bool sixDigits = length >= 7;
+  for (uint8_t i = 0; i < 6; ++i) if (!isDigit(text[i])) sixDigits = false;
+  bool sevenDigits = length >= 8;
+  for (uint8_t i = 0; i < 7; ++i) if (!isDigit(text[i])) sevenDigits = false;
+  if (sevenDigits && text[7] == 'z') text += 8;        // DDDHHMMz
+  else if (sixDigits && text[6] == '/') text += 7;      // DDHHMM/
+  copyTrimmedAprsText(text, out, capacity);
+}
+
 int findStation(const char *call) {
   for (int i = 0; i < stationCount; ++i) if (!strcmp(stations[i].call, call)) return i;
   if (stationCount >= MAX_STATIONS) {
@@ -348,6 +405,7 @@ int findStation(const char *call) {
     --stationCount;
   }
   int n = stationCount++;
+  memset(&stations[n], 0, sizeof(stations[n]));
   strncpy(stations[n].call, call, sizeof(stations[n].call) - 1);
   stations[n].call[sizeof(stations[n].call) - 1] = 0;
   stations[n].hasPos = false;
@@ -695,7 +753,12 @@ void showPacket(const char *packet, int rssi, float snr, bool fromAprsIs = false
   int ix = findStation(src);
   stations[ix].heardAt = millis();
   stations[ix].timestamp = currentGpsTimestamp();
-  if (extractPosition(info, lat, lon)) { stations[ix].lat = lat; stations[ix].lon = lon; stations[ix].hasPos = true; }
+  if (extractPosition(info, lat, lon)) {
+    stations[ix].lat = lat; stations[ix].lon = lon; stations[ix].hasPos = true;
+    extractBeaconText(info, stations[ix].beaconText, sizeof(stations[ix].beaconText));
+  } else if (info[0] == '>') {
+    extractStatusText(info, stations[ix].statusText, sizeof(stations[ix].statusText));
+  }
   if (sdReady && !rewriteStationLog()) Serial.println("SD: Stationsliste konnte nicht gespeichert werden");
   if (fromAprsIs) Serial.printf("\nAPRS-IS RX %s\n", packet);
   else Serial.printf("\nRX %s  RSSI %d dBm  SNR %.1f dB\n%s\n", packet, rssi, snr, packet);
@@ -1273,6 +1336,8 @@ void handleWebState() {
     if (rank) json += ',';
     json += "{\"call\":"; appendJsonString(json, stations[i].call);
     json += ",\"index\":"; json += i;
+    json += ",\"beaconText\":"; appendJsonString(json, stations[i].beaconText);
+    json += ",\"statusText\":"; appendJsonString(json, stations[i].statusText);
     json += ",\"timestamp\":"; json += stations[i].timestamp ? String(stations[i].timestamp) : "null";
     json += ",\"lat\":"; json += stations[i].hasPos ? String(stations[i].lat, 6) : "null";
     json += ",\"lon\":"; json += stations[i].hasPos ? String(stations[i].lon, 6) : "null";
@@ -1729,8 +1794,11 @@ void handleKey(char key) {
     else appendChar(editBuffer, min((size_t)editLimit + 1, sizeof(editBuffer)), key);
     uiDirty = true; return;
   }
-  if (key == '\r' || key == '\n') {
-    if (currentPage == 1) { composeStage = 1; composeTo[0] = composeText[0] = 0; uiDirty = true; }
+  if (currentPage == 0 && stationDetailsOpen && (key == 27 || key == '\b' || key == 127)) {
+    stationDetailsOpen = false; uiDirty = true;
+  } else if (key == '\r' || key == '\n') {
+    if (currentPage == 0 && stationCount) { stationDetailsOpen = !stationDetailsOpen; uiDirty = true; }
+    else if (currentPage == 1) { composeStage = 1; composeTo[0] = composeText[0] = 0; uiDirty = true; }
     else if (currentPage == 2 || currentPage == 3) activateSelectedSetting();
   } else if (currentPage == 1 && (key == 'm' || key == 'M')) {
     composeStage = 1; composeTo[0] = composeText[0] = 0; uiDirty = true;
@@ -1740,8 +1808,8 @@ void handleKey(char key) {
     if (deleteMessageAt(messageCount - 1 - messageSelection)) showUiNotice("Nachricht geloescht");
   } else if (currentPage == 0 && (key == 'd' || key == 'D') && stationCount) {
     int stationOrder[MAX_STATIONS]; getStationOrderNewestFirst(stationOrder);
-    if (deleteStationAt(stationOrder[stationSelection])) showUiNotice("Station geloescht");
-  } else if (key >= '1' && key <= '4') { currentPage = key - '1'; uiDirty = true; }
+    if (deleteStationAt(stationOrder[stationSelection])) { stationDetailsOpen = false; showUiNotice("Station geloescht"); }
+  } else if (key >= '1' && key <= '4') { currentPage = key - '1'; stationDetailsOpen = false; uiDirty = true; }
 }
 
 void handleTrackball(int dx, int dy, bool click) {
@@ -1760,6 +1828,7 @@ void handleTrackball(int dx, int dy, bool click) {
   if (dx && millis() - lastPageChange >= 350) {
     if (dx < 0) currentPage = (currentPage + 3) % 4;
     else currentPage = (currentPage + 1) % 4;
+    stationDetailsOpen = false;
     lastPageChange = millis();
     changed = true;
   }
@@ -1770,7 +1839,8 @@ void handleTrackball(int dx, int dy, bool click) {
     if (currentPage == 3) { int old = detailsSelection; detailsSelection = constrain((int)detailsSelection - dy, 0, DETAIL_SETTING_COUNT - 1); changed |= old != detailsSelection; }
   }
   if (click) {
-    if (currentPage == 1 && !composeStage) { startReplyToSelectedMessage(); changed = true; }
+    if (currentPage == 0 && stationCount) { stationDetailsOpen = !stationDetailsOpen; changed = true; }
+    else if (currentPage == 1 && !composeStage) { startReplyToSelectedMessage(); changed = true; }
     else if ((currentPage == 2 || currentPage == 3) && !editMode) { activateSelectedSetting(); changed = true; }
     else if (editMode) { commitEdit(); changed = true; }
   }
@@ -1893,6 +1963,33 @@ void updateFooter() {
   drawFooter();
 }
 
+void drawWrappedStationText(const char *text, int x, int y, uint8_t maxChars, uint8_t maxLines) {
+  const char *cursor = text;
+  char line[52];
+  for (uint8_t row = 0; row < maxLines && *cursor; ++row) {
+    while (*cursor == ' ') ++cursor;
+    if (!*cursor) break;
+    size_t remaining = strlen(cursor);
+    size_t count = min(remaining, (size_t)maxChars);
+    if (remaining > count) {
+      size_t split = count;
+      while (split && cursor[split] != ' ') --split;
+      if (split) count = split;
+    }
+    memcpy(line, cursor, count);
+    line[count] = 0;
+    display->setCursor(x, y + row * 14);
+    display->print(line);
+    cursor += count;
+  }
+  while (*cursor == ' ') ++cursor;
+  if (*cursor) {
+    int markerX = x + maxChars * 6 - 18;
+    display->setCursor(markerX, y + (maxLines - 1) * 14);
+    display->print("...");
+  }
+}
+
 void showUiNotice(const char *message) {
   strncpy(uiNotice, message, sizeof(uiNotice) - 1);
   uiNotice[sizeof(uiNotice) - 1] = 0;
@@ -2008,8 +2105,27 @@ void sleepDisplay() {
 
 void drawStations() {
   drawHeader("Stationen");
+  if (stationDetailsOpen && stationCount) {
+    int order[MAX_STATIONS]; getStationOrderNewestFirst(order);
+    stationSelection = min((uint8_t)(stationCount - 1), stationSelection);
+    Station &station = stations[order[stationSelection]];
+    display->setTextSize(1); display->setTextColor(C_YELLOW, C_BG);
+    display->setCursor(10, 48); display->printf("%s | Station %u/%u", station.call, stationSelection + 1, stationCount);
+    display->setTextColor(C_MUTED, C_BG); display->setCursor(10, 63);
+    if (station.hasPos) display->printf("%.5f, %.5f", station.lat, station.lon);
+    else display->print("Keine Positionsdaten");
+    display->setTextColor(C_CYAN, C_BG); display->setCursor(10, 82); display->print("Bakentext:");
+    display->setTextColor(C_WHITE, C_BG);
+    drawWrappedStationText(station.beaconText[0] ? station.beaconText : "—", 10, 96, 48, 4);
+    display->setTextColor(C_CYAN, C_BG); display->setCursor(10, 153); display->print("Statustext:");
+    display->setTextColor(C_WHITE, C_BG);
+    drawWrappedStationText(station.statusText[0] ? station.statusText : "—", 10, 167, 48, 3);
+    display->setTextColor(C_MUTED, C_BG); display->setCursor(10, 202); display->print("Klick: zur Stationsliste | Hoch/Runter: Station");
+    drawFooter();
+    return;
+  }
   display->setTextSize(1); display->setTextColor(C_MUTED, C_BG);
-  display->setCursor(8, 43); display->print("d: loeschen | Rufzeichen Distanz Richtung");
+  display->setCursor(8, 43); display->print("Klick: Details | d: loeschen | Rufzeichen Distanz Richtung");
   if (!stationCount) {
     display->setTextColor(C_WHITE, C_BG); display->setCursor(20, 95); display->setTextSize(2);
     display->print("Warte auf Stationen...");
