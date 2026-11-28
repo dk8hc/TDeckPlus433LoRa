@@ -13,7 +13,22 @@
 #include <TinyGPSPlus.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#if __has_include(<BLEDevice.h>)
+#define TDECK_LEGACY_BLE_API 1
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <BLESecurity.h>
+#else
+#define TDECK_LEGACY_BLE_API 0
+#include <BLE.h>
+#endif
 #include <ESP_I2S.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
 #include "web_page.h"
 
 // T-Deck Plus pins, from the current LILYGO board documentation.
@@ -59,11 +74,12 @@ static const uint32_t BEACON_INTERVAL_MS = 180000;
 static const uint32_t DISPLAY_IDLE_TIMEOUT_MS = 60000;
 static const uint32_t GPS_STALE_MS = 120000;
 static const uint32_t SMART_BEACON_MIN_GAP_MS = 30000;
+static const uint32_t PAGE_CHANGE_DEBOUNCE_MS = 650;
 static const uint8_t FIRST_SYMBOL_PRESET = 12;
 static const uint8_t WIFI_MODE_SETTING = 19;
 static const uint8_t APRSIS_SETTING = 24;
 static const uint8_t KEY_LOCK_SETTING = 28;
-static const uint8_t MAIN_SETTING_ITEMS[] = {0, 1, 2, 3, 4, 22, 23, 19, 20, 21, APRSIS_SETTING, KEY_LOCK_SETTING};
+static const uint8_t MAIN_SETTING_ITEMS[] = {0, 1, 2, 3, 23, 32, 29, 30, 31, 4, 22, 19, 20, 21, APRSIS_SETTING, KEY_LOCK_SETTING};
 static const uint8_t MAIN_SETTING_COUNT = sizeof(MAIN_SETTING_ITEMS) / sizeof(MAIN_SETTING_ITEMS[0]);
 static const uint8_t DETAIL_SETTING_COUNT = 22; // SmartBeacon, symbols, position options, APRS-IS
 
@@ -71,13 +87,40 @@ SX1262 radio = new Module(PIN_LORA_CS, PIN_LORA_DIO1, PIN_LORA_RST, PIN_LORA_BUS
 TFT_eSPI *display = new TFT_eSPI();
 TinyGPSPlus gps;
 HardwareSerial gpsSerial(1);
+// Temporary GPS diagnostics: retain complete NMEA lines for the serial monitor.
+char gpsDebugLine[128];
+size_t gpsDebugIndex = 0;
+bool gpsRawOutputEnabled = false;
 Preferences prefs;
 WebServer webServer(80);
 WiFiClient aprsIsClient;
 bool webRoutesConfigured = false;
 bool webServerStarted = false;
-enum WifiProfileMode : uint8_t { WLAN_OFF = 0, WLAN_AP = 1, WLAN_CLIENT = 2 };
+enum WifiProfileMode : uint8_t { WLAN_OFF = 0, WLAN_AP = 1, WLAN_CLIENT = 2, WIRELESS_BLUETOOTH = 3 };
 uint8_t wifiMode = WLAN_OFF;
+static const char BLE_DEVICE_NAME[] = "TDeck APRS TNC";
+// APRSdroid 9M2PJU Mod's BLE-KISS profile used by CA2RXU LoRa APRS Tracker.
+static const char BLE_KISS_SERVICE_UUID[] = "00000001-BA2A-46C9-AE49-01B0961F68BB";
+static const char BLE_KISS_RX_UUID[] = "00000002-BA2A-46C9-AE49-01B0961F68BB";
+static const char BLE_KISS_TX_UUID[] = "00000003-BA2A-46C9-AE49-01B0961F68BB";
+#if TDECK_LEGACY_BLE_API
+BLEServer *bleServer = nullptr;
+BLECharacteristic *bleTxCharacteristic = nullptr;
+#else
+BLEServer bleServer;
+BLECharacteristic bleTxCharacteristic;
+#endif
+bool bleStarted = false;
+volatile bool bleConnected = false;
+uint32_t blePairingPin = 0;
+uint8_t bleRxQueue[512];
+volatile uint16_t bleRxHead = 0, bleRxTail = 0;
+portMUX_TYPE bleRxMux = portMUX_INITIALIZER_UNLOCKED;
+bool manualPositionEnabled = false;
+double manualLatitude = 0.0, manualLongitude = 0.0;
+bool manualLatitudeSet = false, manualLongitudeSet = false;
+bool gpsUartStarted = false;
+bool gpsFreshFixAfterResume = false;
 char wifiSsid[33] = "TDeck-AP";
 char wifiPassword[64] = "";
 int lastWifiStatus = -1;
@@ -169,6 +212,7 @@ bool audioReady = false;
 I2SClass audioI2S(I2S_NUM_0);
 bool messageToneEnabled = true;
 bool batteryStatusEnabled = false;
+uint8_t statusBeaconInterval = 10;
 uint8_t keyLockTimeoutSeconds = 0;
 bool keyboardLocked = false;
 uint8_t keyLockSequenceStage = 0;
@@ -183,6 +227,16 @@ uint32_t activeCpuFrequencyMhz = 160;
 uint32_t messageBeepStartedAt = 0;
 uint32_t messageBeepSample = 0;
 uint8_t currentPage = 0;
+static const uint8_t SERIAL_LOG_CAPACITY = 50;
+static const uint8_t SERIAL_LOG_LINE_CHARS = 240;
+static const uint8_t SERIAL_LOG_VISIBLE_LINES = 4;
+char serialLogLines[SERIAL_LOG_CAPACITY][SERIAL_LOG_LINE_CHARS];
+char serialLogPartial[SERIAL_LOG_LINE_CHARS];
+uint8_t serialLogHead = 0;
+uint8_t serialLogCount = 0;
+uint8_t logScrollOffset = 0;
+size_t serialLogPartialLength = 0;
+portMUX_TYPE serialLogMux = portMUX_INITIALIZER_UNLOCKED;
 uint8_t stationSelection = 0, messageSelection = 0, settingsSelection = 0;
 uint8_t settingsMenuSelection = 0, detailsSelection = 0;
 bool stationDetailsOpen = false;
@@ -223,6 +277,7 @@ void wakeDisplay();
 void updateBatteryReading();
 void drawBatteryIndicator();
 void applyBatteryCpuFrequency();
+void applyPositionSource();
 void serviceAprsIs();
 void stopAprsIs();
 bool sendOwnPacketToAprsIs(const char *packet);
@@ -230,6 +285,140 @@ void forwardLoRaPacketToAprsIs(const char *source, const char *gt, const char *c
 void serviceKeyLock();
 void showKeyLockPrompt();
 void handleLockedKey(char key);
+
+void captureSerialLog(const char *data, size_t length) {
+  bool addedLine = false;
+  portENTER_CRITICAL(&serialLogMux);
+  for (size_t i = 0; i < length; ++i) {
+    char c = data[i];
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (serialLogPartialLength) {
+        serialLogPartial[serialLogPartialLength] = 0;
+        memcpy(serialLogLines[serialLogHead], serialLogPartial, serialLogPartialLength + 1);
+        serialLogHead = (serialLogHead + 1) % SERIAL_LOG_CAPACITY;
+        if (serialLogCount < SERIAL_LOG_CAPACITY) ++serialLogCount;
+        serialLogPartialLength = 0;
+        addedLine = true;
+      }
+    } else if (serialLogPartialLength < SERIAL_LOG_LINE_CHARS - 1) {
+      serialLogPartial[serialLogPartialLength++] = c;
+    }
+  }
+  portEXIT_CRITICAL(&serialLogMux);
+  if (addedLine && currentPage == 5) uiDirty = true;
+}
+
+bool copySerialLogLine(uint8_t chronologicalIndex, char *destination, size_t capacity) {
+  if (!destination || !capacity) return false;
+  bool found = false;
+  portENTER_CRITICAL(&serialLogMux);
+  if (chronologicalIndex < serialLogCount) {
+    uint8_t oldest = (serialLogHead + SERIAL_LOG_CAPACITY - serialLogCount) % SERIAL_LOG_CAPACITY;
+    uint8_t index = (oldest + chronologicalIndex) % SERIAL_LOG_CAPACITY;
+    strncpy(destination, serialLogLines[index], capacity - 1);
+    destination[capacity - 1] = 0;
+    found = true;
+  }
+  portEXIT_CRITICAL(&serialLogMux);
+  return found;
+}
+
+uint8_t currentSerialLogCount() {
+  portENTER_CRITICAL(&serialLogMux);
+  uint8_t count = serialLogCount;
+  portEXIT_CRITICAL(&serialLogMux);
+  return count;
+}
+
+void logSerialPrint(const char *text) {
+  if (!text) return;
+  Serial.print(text);
+  captureSerialLog(text, strlen(text));
+}
+
+void logSerialPrintln(const char *text = nullptr) {
+  if (text) Serial.println(text);
+  else Serial.println();
+  if (text) captureSerialLog(text, strlen(text));
+  captureSerialLog("\r\n", 2);
+}
+
+void logSerialPrintf(const char *format, ...) {
+  char output[512];
+  va_list arguments;
+  va_start(arguments, format);
+  int length = vsnprintf(output, sizeof(output), format, arguments);
+  va_end(arguments);
+  if (length <= 0) return;
+  size_t written = min((size_t)length, sizeof(output) - 1);
+  Serial.write((const uint8_t *)output, written);
+  captureSerialLog(output, written);
+}
+
+size_t logSerialWrite(const uint8_t *data, size_t length) {
+  size_t written = Serial.write(data, length);
+  captureSerialLog((const char *)data, written);
+  return written;
+}
+
+size_t logSerialWrite(uint8_t value) {
+  size_t written = Serial.write(value);
+  char c = (char)value;
+  captureSerialLog(&c, written);
+  return written;
+}
+
+bool parseDecimalDegrees(const char *text, double minimum, double maximum, double &value) {
+  if (!text || !*text) return false;
+  const char *p = text;
+  if (*p == '-' || *p == '+') ++p;
+  bool digitSeen = false, decimalSeen = false;
+  for (; *p; ++p) {
+    if (isdigit((unsigned char)*p)) digitSeen = true;
+    else if (*p == '.' && !decimalSeen) decimalSeen = true;
+    else return false;
+  }
+  if (!digitSeen) return false;
+  char *end = nullptr;
+  double parsed = strtod(text, &end);
+  if (end == text || *end || !isfinite(parsed) || parsed < minimum || parsed > maximum) return false;
+  value = parsed;
+  return true;
+}
+
+bool manualPositionValid() {
+  return manualLatitudeSet && manualLongitudeSet &&
+         isfinite(manualLatitude) && isfinite(manualLongitude) &&
+         manualLatitude >= -90.0 && manualLatitude <= 90.0 &&
+         manualLongitude >= -180.0 && manualLongitude <= 180.0;
+}
+
+bool currentPositionValid() {
+  return manualPositionEnabled ? manualPositionValid() :
+      (gpsFreshFixAfterResume && gps.location.isValid() && gps.location.age() < GPS_STALE_MS);
+}
+
+double currentLatitude() { return manualPositionEnabled ? manualLatitude : gps.location.lat(); }
+double currentLongitude() { return manualPositionEnabled ? manualLongitude : gps.location.lng(); }
+
+void applyPositionSource() {
+  // Keep the GPS UART initialized, as in the working reference sketch.
+  // Do not end/restart the hardware UART when changing position source.
+  if (!gpsUartStarted) {
+    gpsSerial.begin(38400, SERIAL_8N1, 44, 43);
+    gpsUartStarted = true;
+    logSerialPrintln("GPS UART gestartet: RX=44 TX=43 @ 38400 Baud");
+  }
+  if (manualPositionEnabled) {
+    gpsDebugIndex = 0;
+    logSerialPrintln("Positionsquelle: Manuell | GPS-Daten werden ignoriert");
+  } else {
+    gpsDebugIndex = 0;
+    gpsFreshFixAfterResume = false;
+    logSerialPrintln("Positionsquelle: GPS");
+  }
+}
 
 void IRAM_ATTR onTrackUp() { ++trackY; }
 void IRAM_ATTR onTrackRight() { ++trackX; }
@@ -268,6 +457,7 @@ double parseCoord(const char *s, bool latitude) {
 }
 
 uint32_t currentGpsTimestamp() {
+  if (manualPositionEnabled || !gpsFreshFixAfterResume) return 0;
   if (!gps.date.isValid() || !gps.time.isValid() ||
       gps.date.age() > GPS_STALE_MS || gps.time.age() > GPS_STALE_MS) return 0;
   int year = gps.date.year();
@@ -477,16 +667,16 @@ void persistReceivedMessage(const char *from, const char *text, uint32_t timesta
   record.timestamp = timestamp;
   File file = SD.open(MESSAGE_LOG_PATH, FILE_APPEND);
   if (!file) {
-    Serial.println("SD: Nachrichtenprotokoll kann nicht geoeffnet werden");
+    logSerialPrintln("SD: Nachrichtenprotokoll kann nicht geoeffnet werden");
     return;
   }
   size_t written = file.write((const uint8_t *)&record, sizeof(record));
   size_t logSize = file.size();
   file.flush();
   file.close();
-  if (written != sizeof(record)) Serial.println("SD: Nachricht konnte nicht vollstaendig gespeichert werden");
+  if (written != sizeof(record)) logSerialPrintln("SD: Nachricht konnte nicht vollstaendig gespeichert werden");
   else if (logSize > sizeof(record) * (size_t)MAX_MESSAGES && !rewriteReceivedMessageLog())
-    Serial.println("SD: Nachrichtenarchiv konnte nicht auf 200 Eintraege begrenzt werden");
+    logSerialPrintln("SD: Nachrichtenarchiv konnte nicht auf 200 Eintraege begrenzt werden");
 }
 
 void loadReceivedMessages() {
@@ -521,8 +711,8 @@ void loadReceivedMessages() {
   file.close();
   if (messageCount) {
     messageSelection = 0;
-    Serial.printf("SD: %u empfangene Nachrichten wiederhergestellt\n", messageCount);
-    if (legacy && !rewriteReceivedMessageLog()) Serial.println("SD: Altes Nachrichtenformat konnte nicht migriert werden");
+    logSerialPrintf("SD: %u empfangene Nachrichten wiederhergestellt\n", messageCount);
+    if (legacy && !rewriteReceivedMessageLog()) logSerialPrintln("SD: Altes Nachrichtenformat konnte nicht migriert werden");
   }
 }
 
@@ -564,7 +754,7 @@ bool deleteMessageAt(uint8_t index) {
   if (!messageCount) messageSelection = 0;
   else if (messageSelection >= messageCount) messageSelection = messageCount - 1;
   bool archived = rewriteReceivedMessageLog();
-  if (sdReady && !archived) Serial.println("SD: Nachrichtenarchiv konnte nach dem Loeschen nicht aktualisiert werden");
+  if (sdReady && !archived) logSerialPrintln("SD: Nachrichtenarchiv konnte nach dem Loeschen nicht aktualisiert werden");
   uiDirty = true;
   return true;
 }
@@ -648,8 +838,8 @@ void loadStationLog() {
     ++stationCount;
   }
   file.close();
-  if (stationCount) Serial.printf("SD: %u Stationen wiederhergestellt\n", stationCount);
-  if (legacy && stationCount && !rewriteStationLog()) Serial.println("SD: Altes Stationsformat konnte nicht migriert werden");
+  if (stationCount) logSerialPrintf("SD: %u Stationen wiederhergestellt\n", stationCount);
+  if (legacy && stationCount && !rewriteStationLog()) logSerialPrintln("SD: Altes Stationsformat konnte nicht migriert werden");
 }
 
 bool deleteStationAt(uint8_t index) {
@@ -659,7 +849,7 @@ bool deleteStationAt(uint8_t index) {
   if (!stationCount) stationSelection = 0;
   else if (stationSelection >= stationCount) stationSelection = stationCount - 1;
   bool archived = rewriteStationLog();
-  if (sdReady && !archived) Serial.println("SD: Stationsliste konnte nach dem Loeschen nicht aktualisiert werden");
+  if (sdReady && !archived) logSerialPrintln("SD: Stationsliste konnte nach dem Loeschen nicht aktualisiert werden");
   uiDirty = true;
   return true;
 }
@@ -667,10 +857,10 @@ bool deleteStationAt(uint8_t index) {
 void initializeMessageStorage() {
   sdReady = SD.begin(PIN_SD_CS, SPI, 20000000);
   if (!sdReady) {
-    Serial.println("SD: nicht verfuegbar; empfangene Nachrichten bleiben nur bis zum Neustart gespeichert");
+    logSerialPrintln("SD: nicht verfuegbar; empfangene Nachrichten bleiben nur bis zum Neustart gespeichert");
     return;
   }
-  Serial.printf("SD: Karte bereit, %llu MB\n", (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)));
+  logSerialPrintf("SD: Karte bereit, %llu MB\n", (unsigned long long)(SD.cardSize() / (1024ULL * 1024ULL)));
   loadReceivedMessages();
   loadStationLog();
 }
@@ -697,7 +887,7 @@ void startMessageBeep() {
   messageBeepSample = 0;
   const int16_t silence[64] = {};
   audioI2S.write(silence, sizeof(silence));
-  Serial.println("Audio: 1750-Hz-Piep gestartet (500 ms)");
+  logSerialPrintln("Audio: 1750-Hz-Piep gestartet (500 ms)");
 }
 
 void serviceMessageBeep() {
@@ -720,7 +910,7 @@ void serviceMessageBeep() {
   }
   size_t written = audioI2S.write(samples, sizeof(samples));
   if (written != sizeof(samples)) {
-    Serial.printf("Audio I2S Schreibfehler: %d, %u/%u Bytes\n", audioI2S.lastError(),
+    logSerialPrintf("Audio I2S Schreibfehler: %d, %u/%u Bytes\n", audioI2S.lastError(),
                   (unsigned)written, (unsigned)sizeof(samples));
   }
 }
@@ -741,11 +931,11 @@ void showPacket(const char *packet, int rssi, float snr, bool fromAprsIs = false
   bool beepAfterPacketHandling = false;
   char src[16] = "?", info[160] = "";
   const char *gt = strchr(packet, '>'), *colon = strchr(packet, ':');
-  if (!gt || !colon || gt > colon) { Serial.printf("RX raw [%d bytes], RSSI %d SNR %.1f\n", (int)strlen(packet), rssi, snr); return; }
+  if (!gt || !colon || gt > colon) { logSerialPrintf("RX raw [%d bytes], RSSI %d SNR %.1f\n", (int)strlen(packet), rssi, snr); return; }
   cleanSource(packet, src, sizeof(src));
   if (!src[0]) strcpy(src, "?");
   if (strcasecmp(src, myCallsign) == 0) {
-    Serial.printf("Eigenes Rufzeichen in RX ignoriert: %s\n", src);
+    logSerialPrintf("Eigenes Rufzeichen in RX ignoriert: %s\n", src);
     return;
   }
   strncpy(info, colon + 1, sizeof(info) - 1); info[sizeof(info) - 1] = 0;
@@ -759,22 +949,22 @@ void showPacket(const char *packet, int rssi, float snr, bool fromAprsIs = false
   } else if (info[0] == '>') {
     extractStatusText(info, stations[ix].statusText, sizeof(stations[ix].statusText));
   }
-  if (sdReady && !rewriteStationLog()) Serial.println("SD: Stationsliste konnte nicht gespeichert werden");
-  if (fromAprsIs) Serial.printf("\nAPRS-IS RX %s\n", packet);
-  else Serial.printf("\nRX %s  RSSI %d dBm  SNR %.1f dB\n%s\n", packet, rssi, snr, packet);
+  if (sdReady && !rewriteStationLog()) logSerialPrintln("SD: Stationsliste konnte nicht gespeichert werden");
+  if (fromAprsIs) logSerialPrintf("\nAPRS-IS RX %s\n", packet);
+  else logSerialPrintf("\nRX %s  RSSI %d dBm  SNR %.1f dB\n%s\n", packet, rssi, snr, packet);
   if (stations[ix].hasPos) {
-    Serial.printf("  Position: %.5f, %.5f", stations[ix].lat, stations[ix].lon);
-    if (gps.location.isValid() && gps.location.age() < GPS_STALE_MS) {
-      double km = TinyGPSPlus::distanceBetween(gps.location.lat(), gps.location.lng(), stations[ix].lat, stations[ix].lon) / 1000.0;
-      Serial.printf(" | Entfernung: %.1f km", km);
-    } else Serial.print(" | eigene GPS-Position fehlt");
-    Serial.println();
+    logSerialPrintf("  Position: %.5f, %.5f", stations[ix].lat, stations[ix].lon);
+    if (currentPositionValid()) {
+      double km = TinyGPSPlus::distanceBetween(currentLatitude(), currentLongitude(), stations[ix].lat, stations[ix].lon) / 1000.0;
+      logSerialPrintf(" | Entfernung: %.1f km", km);
+    } else logSerialPrint(" | eigene Position fehlt");
+    logSerialPrintln();
   }
   // APRS message format: :ADDRESSEE(9 chars):message{ID
   if (info[0] == ':' && strlen(info) > 11 && info[10] == ':') {
     char visibleText[100];
     copyMessageTextForDisplay(info + 11, visibleText, sizeof(visibleText));
-    Serial.printf("  APRS-Nachricht an %.9s: %s\n", info + 1, visibleText);
+    logSerialPrintf("  APRS-Nachricht an %.9s: %s\n", info + 1, visibleText);
     char target[10]; memcpy(target, info + 1, 9); target[9] = 0;
     for (int i = 8; i >= 0 && target[i] == ' '; --i) target[i] = 0;
     if (strncasecmp(info + 11, "ack", 3) == 0) {
@@ -802,15 +992,15 @@ bool sendPacket(const char *payload) {
   // RadioLib APRS-over-LoRa peers require the 3-byte marker 3C FF 01.
   // Incoming packets from APRSClient begin with this marker before TNC2 text.
   size_t payloadLen = strlen(payload);
-  if (payloadLen > 200) { Serial.println("Fehler: Paket zu lang (max. 200 Zeichen)"); return false; }
+  if (payloadLen > 200) { logSerialPrintln("Fehler: Paket zu lang (max. 200 Zeichen)"); return false; }
   uint8_t frame[203] = { '<', 0xFF, 0x01 };
   memcpy(frame + 3, payload, payloadLen);
   int state = radio.transmit(frame, payloadLen + 3);
   if (state == RADIOLIB_ERR_NONE) {
-    Serial.printf("TX: %s\n", payload);
+    logSerialPrintf("TX: %s\n", payload);
     sendOwnPacketToAprsIs(payload);
   }
-  else Serial.printf("TX fehlgeschlagen: %d\n", state);
+  else logSerialPrintf("TX fehlgeschlagen: %d\n", state);
   radio.startReceive();
   return state == RADIOLIB_ERR_NONE;
 }
@@ -851,7 +1041,7 @@ void maybeAckMessage(const char *packet, const char *info) {
 
   char ack[180];
   snprintf(ack, sizeof(ack), "%s>%s,%s::%-9.9s:ack%s", myCallsign, APRS_TO_CALL, APRS_PATH, source, msgId);
-  Serial.printf("  Sende ACK an %s fuer ID %s\n", source, msgId);
+  logSerialPrintf("  Sende ACK an %s fuer ID %s\n", source, msgId);
   sendPacket(ack);
 }
 
@@ -875,11 +1065,14 @@ void formatAprsCoordinate(double decimalDegrees, bool latitude, uint8_t ambiguit
 }
 
 void sendBeacon(bool manual = false) {
-  if (!gps.location.isValid() || gps.location.age() > GPS_STALE_MS) { Serial.println("Beacon ausgesetzt: GPS-Position nicht aktuell."); return; }
+  if (!currentPositionValid()) {
+    logSerialPrintln(manualPositionEnabled ? "Beacon ausgesetzt: manuelle Koordinaten fehlen oder sind ungueltig." : "Beacon ausgesetzt: GPS-Position nicht aktuell.");
+    return;
+  }
   char lat[10], lon[11], speedExtension[10] = "", altitudeExtension[16] = "", packet[220];
-  formatAprsCoordinate(gps.location.lat(), true, positionPrecision, lat, sizeof(lat));
-  formatAprsCoordinate(gps.location.lng(), false, positionPrecision, lon, sizeof(lon));
-  if (beaconSpeedEnabled && gps.speed.isValid() && gps.speed.age() < GPS_STALE_MS) {
+  formatAprsCoordinate(currentLatitude(), true, positionPrecision, lat, sizeof(lat));
+  formatAprsCoordinate(currentLongitude(), false, positionPrecision, lon, sizeof(lon));
+  if (!manualPositionEnabled && beaconSpeedEnabled && gps.speed.isValid() && gps.speed.age() < GPS_STALE_MS) {
     int course = 0;
     if (gps.course.isValid() && gps.course.age() < GPS_STALE_MS) {
       course = (int)lround(gps.course.deg());
@@ -888,7 +1081,7 @@ void sendBeacon(bool manual = false) {
     int speedKnots = constrain((int)lround(gps.speed.kmph() / 1.852), 0, 999);
     snprintf(speedExtension, sizeof(speedExtension), "%03d/%03d", course, speedKnots);
   }
-  if (beaconAltitudeEnabled && gps.altitude.isValid() && gps.altitude.age() < GPS_STALE_MS && gps.altitude.meters() >= 0) {
+  if (!manualPositionEnabled && beaconAltitudeEnabled && gps.altitude.isValid() && gps.altitude.age() < GPS_STALE_MS && gps.altitude.meters() >= 0) {
     unsigned long altitudeFeet = min((unsigned long)999999, (unsigned long)lround(gps.altitude.meters() * 3.28084));
     snprintf(altitudeExtension, sizeof(altitudeExtension), "/A=%06lu", altitudeFeet);
   }
@@ -897,11 +1090,11 @@ void sendBeacon(bool manual = false) {
   bool positionSent = sendPacket(packet);
   if (positionSent) ++positionBeaconCount;
   lastBeacon = millis();
-  if (gps.course.isValid() && gps.course.age() < 10000) {
+  if (!manualPositionEnabled && gps.course.isValid() && gps.course.age() < 10000) {
     lastBeaconCourseDeg = gps.course.deg();
     lastBeaconCourseValid = true;
   }
-  if (positionSent && positionBeaconCount % 10 == 0) {
+  if (positionSent && positionBeaconCount % statusBeaconInterval == 0) {
     updateBatteryReading();
     char statusText[80];
     if (batteryStatusEnabled && batteryReadingValid)
@@ -913,7 +1106,7 @@ void sendBeacon(bool manual = false) {
       char statusPacket[140];
       snprintf(statusPacket, sizeof(statusPacket), "%s>%s,%s:>%s", myCallsign, APRS_TO_CALL, APRS_PATH, statusText);
       sendPacket(statusPacket);
-      Serial.printf("APRS-Status gesendet (Positionsbake %lu)\n", (unsigned long)positionBeaconCount);
+      logSerialPrintf("APRS-Status gesendet (Positionsbake %lu)\n", (unsigned long)positionBeaconCount);
     }
   }
   if (manual && positionSent) showUiNotice("Bake gesendet");
@@ -925,9 +1118,9 @@ float normalizeAngleDifference(float a, float b) {
 }
 
 void serviceBeaconing() {
-  if (!gps.location.isValid() || gps.location.age() > GPS_STALE_MS) return;
+  if (!currentPositionValid()) return;
   uint32_t now = millis();
-  float speedKmh = (gps.speed.isValid() && gps.speed.age() < 10000) ? gps.speed.kmph() : 0.0f;
+  float speedKmh = (!manualPositionEnabled && gps.speed.isValid() && gps.speed.age() < 10000) ? gps.speed.kmph() : 0.0f;
   uint32_t intervalMs = BEACON_INTERVAL_MS;
   bool turnBeacon = false;
 
@@ -955,7 +1148,7 @@ void serviceBeaconing() {
 
   bool intervalBeacon = (lastBeacon == 0) || (now - lastBeacon >= intervalMs);
   if (intervalBeacon || turnBeacon) {
-    Serial.printf("SmartBeacon: %s | %.1f km/h | Intervall %lu s%s\n",
+    logSerialPrintf("SmartBeacon: %s | %.1f km/h | Intervall %lu s%s\n",
       smartBeaconEnabled ? "aktiv" : "aus (Festintervall)", speedKmh,
       (unsigned long)(intervalMs / 1000UL), turnBeacon && !intervalBeacon ? " | Kursaenderung" : "");
     sendBeacon();
@@ -966,7 +1159,7 @@ void sendMessage(char *line) {
   // Command: m CALLSIGN-SSID message text
   char *target = strtok(line, " \t");
   char *body = strtok(nullptr, "");
-  if (!target || !body) { Serial.println("Nutzung: m ZIEL-SSID Nachrichtentext"); return; }
+  if (!target || !body) { logSerialPrintln("Nutzung: m ZIEL-SSID Nachrichtentext"); return; }
   while (*body == ' ') ++body;
   char padded[10]; memset(padded, ' ', 9); padded[9] = 0;
   size_t n = min(strlen(target), (size_t)9); memcpy(padded, target, n);
@@ -979,29 +1172,42 @@ void sendMessage(char *line) {
 }
 
 void printGpsStatus() {
+  if (manualPositionEnabled) {
+    if (manualPositionValid())
+      logSerialPrintf("Position: Manuell | Fix: ja | %.6f, %.6f\n", manualLatitude, manualLongitude);
+    else
+      logSerialPrintln("Position: Manuell | Latitude/Longitude fehlen oder sind ungueltig");
+    logSerialPrintln("GPS UART-Empfang pausiert");
+    return;
+  }
   if (gps.satellites.isValid())
-    Serial.printf("GPS: %lu Satelliten", (unsigned long)gps.satellites.value());
+    logSerialPrintf("GPS: %lu Satelliten", (unsigned long)gps.satellites.value());
   else
-    Serial.print("GPS: Satellitenzahl noch nicht verfuegbar");
-  if (gps.location.isValid() && gps.location.age() < GPS_STALE_MS) {
-    Serial.printf(" | Fix: ja | %.6f, %.6f | Datenalter %lu s\n",
+    logSerialPrint("GPS: Satellitenzahl noch nicht verfuegbar");
+  if (currentPositionValid()) {
+    logSerialPrintf(" | Fix: ja | %.6f, %.6f | Datenalter %lu s\n",
       gps.location.lat(), gps.location.lng(), (unsigned long)(gps.location.age() / 1000));
   } else {
-    Serial.printf(" | Fix: nein | letzte Positionsdaten %s\n",
+    logSerialPrintf(" | Fix: nein | letzte Positionsdaten %s\n",
       gps.location.isValid() ? "veraltet" : "keine");
   }
-  Serial.printf("GPS Parser: Zeichen %lu | NMEA OK %lu | Pruefsummenfehler %lu | Saetze mit Fix %lu\n",
+  logSerialPrintf("GPS Parser: Zeichen %lu | NMEA OK %lu | Pruefsummenfehler %lu | Saetze mit Fix %lu\n",
     (unsigned long)gps.charsProcessed(), (unsigned long)gps.passedChecksum(),
     (unsigned long)gps.failedChecksum(), (unsigned long)gps.sentencesWithFix());
 }
 
 void handleCommand(char *line) {
   if (!strcmp(line, "?")) {
-    Serial.println("Befehle: ? | b (Position senden) | m ZIEL-SSID Text | p (GPS)");
+    logSerialPrintln("Befehle: ? | b (Position senden) | m ZIEL-SSID Text | p (GPS) | roh (GPS-Rohdaten umschalten)");
   } else if (!strcmp(line, "b")) sendBeacon(true);
   else if (!strcmp(line, "p")) printGpsStatus();
+  else if (!strcmp(line, "roh")) {
+    gpsRawOutputEnabled = !gpsRawOutputEnabled;
+    gpsDebugIndex = 0;
+    logSerialPrintf("GPS-Rohdatenausgabe %s\n", gpsRawOutputEnabled ? "ein" : "aus");
+  }
   else if (line[0] == 'm' && line[1] == ' ') sendMessage(line + 2);
-  else if (*line) Serial.println("Unbekannter Befehl. ? zeigt Hilfe.");
+  else if (*line) logSerialPrintln("Unbekannter Befehl. ? zeigt Hilfe.");
 }
 
 void loadSettings() {
@@ -1010,8 +1216,13 @@ void loadSettings() {
   s = prefs.getString("comment", "T-Deck Plus"); s.toCharArray(stationComment, sizeof(stationComment));
   s = prefs.getString("status", "LoRa APRS"); s.toCharArray(stationStatus, sizeof(stationStatus));
   stationSymbol = prefs.getChar("symbol", '>');
+  manualPositionEnabled = prefs.getBool("pos_manual", false);
+  String manualLatText = prefs.getString("man_lat", "");
+  String manualLonText = prefs.getString("man_lon", "");
+  manualLatitudeSet = parseDecimalDegrees(manualLatText.c_str(), -90.0, 90.0, manualLatitude);
+  manualLongitudeSet = parseDecimalDegrees(manualLonText.c_str(), -180.0, 180.0, manualLongitude);
   wifiMode = prefs.getUChar("wifi_mode", WLAN_OFF);
-  if (wifiMode > WLAN_CLIENT) wifiMode = WLAN_OFF;
+  if (wifiMode > WIRELESS_BLUETOOTH) wifiMode = WLAN_OFF;
   s = prefs.getString("wifi_ssid", "TDeck-AP"); s.toCharArray(wifiSsid, sizeof(wifiSsid));
   s = prefs.getString("wifi_pass", ""); s.toCharArray(wifiPassword, sizeof(wifiPassword));
   aprsIsEnabled = prefs.getBool("is_on", false);
@@ -1033,6 +1244,7 @@ void loadSettings() {
   positionPrecision = min((uint8_t)4, prefs.getUChar("pos_precision", 0));
   messageToneEnabled = prefs.getBool("tone_on", true);
   batteryStatusEnabled = prefs.getBool("bat_status", false);
+  statusBeaconInterval = constrain(prefs.getUChar("status_int", 10), (uint8_t)1, (uint8_t)100);
   keyLockTimeoutSeconds = prefs.getUChar("keylock_sec", 0);
   if (keyLockTimeoutSeconds != 0 && keyLockTimeoutSeconds != 10 && keyLockTimeoutSeconds != 20 &&
       keyLockTimeoutSeconds != 30 && keyLockTimeoutSeconds != 60) keyLockTimeoutSeconds = 0;
@@ -1046,6 +1258,11 @@ void saveSettings() {
   prefs.putString("comment", stationComment);
   prefs.putString("status", stationStatus);
   prefs.putChar("symbol", stationSymbol);
+  prefs.putBool("pos_manual", manualPositionEnabled);
+  if (manualLatitudeSet) prefs.putString("man_lat", String(manualLatitude, 8));
+  else prefs.putString("man_lat", "");
+  if (manualLongitudeSet) prefs.putString("man_lon", String(manualLongitude, 8));
+  else prefs.putString("man_lon", "");
   prefs.putUChar("wifi_mode", wifiMode);
   prefs.putString("wifi_ssid", wifiSsid);
   prefs.putString("wifi_pass", wifiPassword);
@@ -1068,15 +1285,319 @@ void saveSettings() {
   prefs.putUChar("pos_precision", positionPrecision);
   prefs.putBool("tone_on", messageToneEnabled);
   prefs.putBool("bat_status", batteryStatusEnabled);
+  prefs.putUChar("status_int", statusBeaconInterval);
   prefs.putUChar("keylock_sec", keyLockTimeoutSeconds);
   prefs.end();
-  Serial.printf("Einstellungen gespeichert: %s Symbol %c\n", myCallsign, stationSymbol);
+  logSerialPrintf("Einstellungen gespeichert: %s Symbol %c\n", myCallsign, stationSymbol);
 }
 
 const char *wifiModeName() {
   if (wifiMode == WLAN_AP) return "AP";
   if (wifiMode == WLAN_CLIENT) return "Client";
+  if (wifiMode == WIRELESS_BLUETOOTH) return "Bluetooth";
   return "Aus";
+}
+
+#if TDECK_LEGACY_BLE_API
+class TDeckBleServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *) override { bleConnected = true; uiDirty = true; logSerialPrintln("BLE-Verbindung aufgebaut"); }
+  void onDisconnect(BLEServer *server) override {
+    bleConnected = false;
+    uiDirty = true;
+    logSerialPrintln("BLE-Verbindung getrennt; Advertising wird neu gestartet");
+    server->startAdvertising();
+  }
+};
+
+class TDeckBleRxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    String value = characteristic->getValue();
+    portENTER_CRITICAL(&bleRxMux);
+    for (size_t i = 0; i < value.length(); ++i) {
+      uint16_t next = (bleRxHead + 1) % sizeof(bleRxQueue);
+      if (next == bleRxTail) break;
+      bleRxQueue[bleRxHead] = (uint8_t)value[i];
+      bleRxHead = next;
+    }
+    portEXIT_CRITICAL(&bleRxMux);
+  }
+};
+
+class TDeckBleSecurityCallbacks : public BLESecurityCallbacks {
+  bool onSecurityRequest() override { return true; }
+};
+
+TDeckBleServerCallbacks bleServerCallbacks;
+TDeckBleRxCallbacks bleRxCallbacks;
+TDeckBleSecurityCallbacks bleSecurityCallbacks;
+#endif
+
+void enqueueBleBytes(const uint8_t *data, size_t length) {
+  portENTER_CRITICAL(&bleRxMux);
+  for (size_t i = 0; i < length; ++i) {
+    uint16_t next = (bleRxHead + 1) % sizeof(bleRxQueue);
+    if (next == bleRxTail) break;
+    bleRxQueue[bleRxHead] = data[i];
+    bleRxHead = next;
+  }
+  portEXIT_CRITICAL(&bleRxMux);
+}
+
+void stopBleTnc() {
+  if (!bleStarted) return;
+#if TDECK_LEGACY_BLE_API
+  if (bleServer) bleServer->getAdvertising()->stop();
+  BLEDevice::deinit(false);
+  bleServer = nullptr;
+  bleTxCharacteristic = nullptr;
+#else
+  BLE.stopAdvertising();
+  BLE.end(false);
+  bleServer = BLEServer();
+  bleTxCharacteristic = BLECharacteristic();
+#endif
+  bleStarted = false;
+  bleConnected = false;
+  bleRxHead = bleRxTail = 0;
+  logSerialPrintln("Bluetooth-TNC beendet");
+}
+
+void startBleTnc() {
+  if (bleStarted) return;
+  prefs.begin("lora-aprs", false);
+  blePairingPin = prefs.getUInt("ble_pin", 0xFFFFFFFFUL);
+  if (blePairingPin > 999999) {
+    blePairingPin = (uint32_t)(esp_random() % 1000000UL);
+    prefs.putUInt("ble_pin", blePairingPin);
+  }
+  prefs.end();
+#if TDECK_LEGACY_BLE_API
+  if (!BLEDevice::init(BLE_DEVICE_NAME)) {
+    logSerialPrintln("BLE konnte nicht initialisiert werden");
+    return;
+  }
+  BLEDevice::setSecurityCallbacks(&bleSecurityCallbacks);
+  BLESecurity::setPassKey(true, blePairingPin);
+  BLESecurity::setCapability(ESP_IO_CAP_OUT);
+  BLESecurity::setAuthenticationMode(true, true, true);
+  BLESecurity::setForceAuthentication(false);
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(&bleServerCallbacks);
+  BLEService *service = bleServer->createService(BLE_KISS_SERVICE_UUID);
+  BLECharacteristic *rx = service->createCharacteristic(
+      BLE_KISS_RX_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR |
+                       BLECharacteristic::PROPERTY_WRITE_AUTHEN);
+  rx->setCallbacks(&bleRxCallbacks);
+  bleTxCharacteristic = service->createCharacteristic(
+      BLE_KISS_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ |
+                       BLECharacteristic::PROPERTY_READ_AUTHEN);
+  bleTxCharacteristic->addDescriptor(new BLE2902());
+  service->start();
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  advertising->addServiceUUID(BLE_KISS_SERVICE_UUID);
+  advertising->setScanResponse(true);
+  advertising->start();
+#else
+  BTStatus initStatus = BLE.begin(BLE_DEVICE_NAME);
+  if (!initStatus) {
+    logSerialPrintf("BLE konnte nicht initialisiert werden: %s\n", initStatus.toString());
+    return;
+  }
+  BLESecurity security = BLE.getSecurity();
+  security.setPassKey(true, blePairingPin);
+  security.setIOCapability(BLEIOCapability::DisplayOnly);
+  security.setAuthenticationMode(true, true, true);
+  // Pair only when the client opens the protected KISS characteristics. Some
+  // TNC apps close the link if the server starts pairing before GATT discovery.
+  security.setForceAuthentication(false);
+  security.onSecurityRequest([](const BLEConnInfo &) { return true; });
+  security.onPassKeyDisplay([](const BLEConnInfo &, uint32_t pin) {
+    logSerialPrintf("BLE-Kopplung: PIN %06lu am T-Deck eingeben\n", (unsigned long)pin);
+  });
+  security.onAuthenticationComplete([](const BLEConnInfo &, bool success) {
+    logSerialPrintln(success ? "BLE-PIN akzeptiert" : "BLE-Kopplung fehlgeschlagen");
+  });
+  bleServer = BLE.createServer();
+  bleServer.onConnect([](BLEServer, const BLEConnInfo &) {
+    bleConnected = true; uiDirty = true; logSerialPrintln("BLE-Verbindung aufgebaut");
+  });
+  bleServer.onDisconnect([](BLEServer, const BLEConnInfo &, uint8_t reason) {
+    bleConnected = false; uiDirty = true;
+    logSerialPrintf("BLE-Verbindung getrennt (Grund 0x%02X); Advertising neu gestartet\n", reason);
+    BLE.startAdvertising();
+  });
+  BLEService service = bleServer.createService(BLE_KISS_SERVICE_UUID);
+  BLECharacteristic rx = service.createCharacteristic(
+      BLE_KISS_RX_UUID, BLEProperty::Write | BLEProperty::WriteNR, BLEPermission::WriteAuthenticated);
+  rx.onWrite([](BLECharacteristic &characteristic, const BLEConnInfo &) {
+    size_t length = 0;
+    const uint8_t *value = characteristic.getValue(&length);
+    if (value && length) enqueueBleBytes(value, length);
+  });
+  bleTxCharacteristic = service.createCharacteristic(
+      BLE_KISS_TX_UUID, BLEProperty::Notify | BLEProperty::Read, BLEPermission::ReadAuthenticated);
+  if (!bleServer.start()) {
+    logSerialPrintln("BLE GATT-Server konnte nicht gestartet werden");
+    BLE.end(false);
+    return;
+  }
+  BLEAdvertising advertising = BLE.getAdvertising();
+  advertising.addServiceUUID(BLE_KISS_SERVICE_UUID);
+  advertising.setScanResponse(true);
+  if (!BLE.startAdvertising()) {
+    logSerialPrintln("BLE Advertising konnte nicht gestartet werden");
+    BLE.end(false);
+    return;
+  }
+#endif
+  bleStarted = true;
+  logSerialPrintf("BLE-KISS TNC bereit | Name '%s' | Kopplungs-PIN %06lu\n",
+                BLE_DEVICE_NAME, (unsigned long)blePairingPin);
+}
+
+bool decodeAx25Address(const uint8_t *block, char *call, size_t capacity, bool &repeated) {
+  if (!block || capacity < 2) return false;
+  char base[7];
+  size_t n = 0;
+  for (uint8_t i = 0; i < 6; ++i) {
+    char c = (char)(block[i] >> 1);
+    if (c == ' ') continue;
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+    base[n++] = c;
+  }
+  if (!n) return false;
+  base[n] = 0;
+  uint8_t ssid = (block[6] >> 1) & 0x0F;
+  repeated = (block[6] & 0x80) != 0;
+  int written = ssid ? snprintf(call, capacity, "%s-%u", base, ssid)
+                     : snprintf(call, capacity, "%s", base);
+  return written > 0 && (size_t)written < capacity;
+}
+
+bool decodeKissToTnc2(const uint8_t *kissData, size_t kissLength, char *packet, size_t packetCapacity) {
+  if (!kissData || !packet || packetCapacity < 8 || kissLength < 2) return false;
+
+  // Accept a TNC2 text payload too, for KISS bridges that carry text directly.
+  bool printable = true;
+  for (size_t i = 0; i < kissLength; ++i)
+    if (kissData[i] < 0x20 || kissData[i] > 0x7E) { printable = false; break; }
+  if (printable) {
+    const char *text = (const char *)kissData;
+    const char *gt = (const char *)memchr(text, '>', kissLength);
+    const char *colon = (const char *)memchr(text, ':', kissLength);
+    if (gt && colon && gt < colon && kissLength < packetCapacity) {
+      memcpy(packet, text, kissLength);
+      size_t n = kissLength;
+      while (n && (packet[n - 1] == '\r' || packet[n - 1] == '\n')) --n;
+      packet[n] = 0;
+      return n > 0;
+    }
+  }
+
+  // KISS data frames carry an AX.25 UI frame: destination, source, optional
+  // digipeaters, control, PID, then the APRS information field.
+  uint8_t addresses[10][7];
+  bool repeated[10] = {};
+  size_t addressCount = 0, offset = 0;
+  bool lastAddress = false;
+  while (!lastAddress && addressCount < 10) {
+    if (offset + 7 > kissLength) return false;
+    memcpy(addresses[addressCount], kissData + offset, 7);
+    lastAddress = (kissData[offset + 6] & 0x01) != 0;
+    offset += 7;
+    ++addressCount;
+  }
+  if (!lastAddress || addressCount < 2 || offset + 2 > kissLength) return false;
+
+  char calls[10][16];
+  for (size_t i = 0; i < addressCount; ++i)
+    if (!decodeAx25Address(addresses[i], calls[i], sizeof(calls[i]), repeated[i])) return false;
+  if (kissData[offset] != 0x03 || kissData[offset + 1] != 0xF0) return false;
+  offset += 2;
+  if (offset >= kissLength) return false;
+
+  size_t used = 0;
+  int written = snprintf(packet, packetCapacity, "%s>%s", calls[1], calls[0]);
+  if (written <= 0 || (size_t)written >= packetCapacity) return false;
+  used = (size_t)written;
+  for (size_t i = 2; i < addressCount; ++i) {
+    written = snprintf(packet + used, packetCapacity - used, ",%s%s", calls[i], repeated[i] ? "*" : "");
+    if (written <= 0 || (size_t)written >= packetCapacity - used) return false;
+    used += (size_t)written;
+  }
+  if (used + 2 > packetCapacity) return false;
+  packet[used++] = ':';
+  while (offset < kissLength && (kissData[offset] == '\r' || kissData[offset] == '\n')) ++offset;
+  size_t infoLength = kissLength - offset;
+  while (infoLength && (kissData[offset + infoLength - 1] == '\r' || kissData[offset + infoLength - 1] == '\n')) --infoLength;
+  if (!infoLength || used + infoLength >= packetCapacity) return false;
+  memcpy(packet + used, kissData + offset, infoLength);
+  packet[used + infoLength] = 0;
+  return true;
+}
+
+void serviceBleKiss() {
+  static uint8_t frame[256];
+  static size_t frameLen = 0;
+  static bool inFrame = false, escaped = false;
+  for (;;) {
+    uint8_t b = 0;
+    portENTER_CRITICAL(&bleRxMux);
+    bool available = bleRxTail != bleRxHead;
+    if (available) { b = bleRxQueue[bleRxTail]; bleRxTail = (bleRxTail + 1) % sizeof(bleRxQueue); }
+    portEXIT_CRITICAL(&bleRxMux);
+    if (!available) break;
+    if (b == 0xC0) {
+      if (inFrame && frameLen >= 2 && frame[0] == 0x00) {
+        char packet[240];
+        if (decodeKissToTnc2(&frame[1], frameLen - 1, packet, sizeof(packet))) {
+          logSerialPrintf("BLE KISS TX -> LoRa: %s\n", packet);
+          sendPacket(packet);
+        } else {
+          logSerialPrintf("BLE KISS: AX.25-Frame konnte nicht dekodiert werden (%u Bytes)\n",
+                        (unsigned)(frameLen - 1));
+        }
+      }
+      inFrame = true; escaped = false; frameLen = 0;
+      continue;
+    }
+    if (!inFrame) continue;
+    if (escaped) {
+      if (b == 0xDC) b = 0xC0;
+      else if (b == 0xDD) b = 0xDB;
+      else { escaped = false; continue; }
+      escaped = false;
+    } else if (b == 0xDB) { escaped = true; continue; }
+    if (frameLen < sizeof(frame)) frame[frameLen++] = b;
+    else { inFrame = false; frameLen = 0; }
+  }
+}
+
+void notifyBleKiss(const uint8_t *rawPacket, size_t rawLength) {
+#if TDECK_LEGACY_BLE_API
+  if (!bleConnected || !bleTxCharacteristic || rawLength <= 3) return;
+#else
+  if (!bleConnected || !bleTxCharacteristic || rawLength <= 3) return;
+#endif
+  size_t start = rawPacket[0] == '<' && rawPacket[1] == 0xFF && rawPacket[2] == 0x01 ? 3 : 0;
+  uint8_t kiss[512]; size_t out = 0;
+  kiss[out++] = 0xC0; kiss[out++] = 0x00;
+  for (size_t i = start; i < rawLength && out < sizeof(kiss) - 3; ++i) {
+    if (rawPacket[i] == 0xC0) { kiss[out++] = 0xDB; kiss[out++] = 0xDC; }
+    else if (rawPacket[i] == 0xDB) { kiss[out++] = 0xDB; kiss[out++] = 0xDD; }
+    else kiss[out++] = rawPacket[i];
+  }
+  kiss[out++] = 0xC0;
+  for (size_t i = 0; i < out; i += 20) {
+    size_t chunk = min((size_t)20, out - i);
+#if TDECK_LEGACY_BLE_API
+    bleTxCharacteristic->setValue(kiss + i, chunk);
+    bleTxCharacteristic->notify();
+#else
+    bleTxCharacteristic.setValue(kiss + i, chunk);
+    bleTxCharacteristic.notify();
+#endif
+  }
 }
 
 void applyWifiMode() {
@@ -1089,19 +1610,23 @@ void applyWifiMode() {
   }
   WiFi.disconnect(false, false);
   WiFi.mode(WIFI_OFF);
+  if (wifiMode != WIRELESS_BLUETOOTH) stopBleTnc();
   if (wifiMode == WLAN_OFF) {
-    Serial.println("WLAN ausgeschaltet");
+    logSerialPrintln("WLAN ausgeschaltet");
+  } else if (wifiMode == WIRELESS_BLUETOOTH) {
+    WiFi.mode(WIFI_OFF);
+    startBleTnc();
   } else if (!wifiSsid[0]) {
-    Serial.println("WLAN nicht gestartet: SSID fehlt");
+    logSerialPrintln("WLAN nicht gestartet: SSID fehlt");
   } else if (wifiMode == WLAN_AP) {
     if (strlen(wifiPassword) < 8) {
-      Serial.println("WLAN-AP nicht gestartet: Passwort muss mindestens 8 Zeichen haben");
+      logSerialPrintln("WLAN-AP nicht gestartet: Passwort muss mindestens 8 Zeichen haben");
     } else {
       WiFi.mode(WIFI_AP);
       if (WiFi.softAP(wifiSsid, wifiPassword)) {
-        Serial.printf("WLAN-AP '%s' aktiv | IP %s\n", wifiSsid, WiFi.softAPIP().toString().c_str());
+        logSerialPrintf("WLAN-AP '%s' aktiv | IP %s\n", wifiSsid, WiFi.softAPIP().toString().c_str());
       } else {
-        Serial.println("WLAN-AP konnte nicht gestartet werden");
+        logSerialPrintln("WLAN-AP konnte nicht gestartet werden");
         WiFi.mode(WIFI_OFF);
       }
     }
@@ -1109,7 +1634,7 @@ void applyWifiMode() {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     WiFi.begin(wifiSsid, wifiPassword);
-    Serial.printf("WLAN-Client verbindet mit '%s'\n", wifiSsid);
+    logSerialPrintf("WLAN-Client verbindet mit '%s'\n", wifiSsid);
   }
   uiDirty = true;
 }
@@ -1121,6 +1646,17 @@ void startSettingEdit() {
     case 1: editBuffer[0] = stationSymbol; editBuffer[1] = 0; editLimit = 1; break;
     case 2: strncpy(editBuffer, stationComment, sizeof(editBuffer)); editLimit = sizeof(stationComment) - 1; break;
     case 3: strncpy(editBuffer, stationStatus, sizeof(editBuffer)); editLimit = sizeof(stationStatus) - 1; break;
+    case 30:
+      if (manualLatitudeSet) snprintf(editBuffer, sizeof(editBuffer), "%.8f", manualLatitude);
+      else editBuffer[0] = 0;
+      editLimit = 15;
+      break;
+    case 31:
+      if (manualLongitudeSet) snprintf(editBuffer, sizeof(editBuffer), "%.8f", manualLongitude);
+      else editBuffer[0] = 0;
+      editLimit = 15;
+      break;
+    case 32: snprintf(editBuffer, sizeof(editBuffer), "%u", statusBeaconInterval); editLimit = 3; break;
     case 5: snprintf(editBuffer, sizeof(editBuffer), "%u", smartSlowRateMin); editLimit = 3; break;
     case 6: snprintf(editBuffer, sizeof(editBuffer), "%u", smartFastRateSec); editLimit = 3; break;
     case 7: snprintf(editBuffer, sizeof(editBuffer), "%u", smartLowSpeedKmh); editLimit = 3; break;
@@ -1145,17 +1681,31 @@ char presetSymbolCode(uint8_t setting) {
 }
 
 void activateSetting() {
-  if (settingsSelection == 4) {
+  if (settingsSelection == 29) {
+    manualPositionEnabled = !manualPositionEnabled;
+    applyPositionSource();
+    stopAprsIs();
+    aprsIsReconnectAt = 0;
+    aprsIsFilterLat = 999.0;
+    lastBeacon = 0;
+    lastBeaconCourseValid = false;
+    saveSettings();
+    if (manualPositionEnabled && !manualPositionValid()) showUiNotice("Latitude/Longitude eingeben");
+    uiDirty = true;
+  } else if (settingsSelection == 4) {
     smartBeaconEnabled = !smartBeaconEnabled;
     saveSettings();
     uiDirty = true;
   } else if (settingsSelection >= FIRST_SYMBOL_PRESET && settingsSelection < WIFI_MODE_SETTING) {
     stationSymbol = presetSymbolCode(settingsSelection);
     saveSettings();
-    Serial.printf("APRS-Symbol gesetzt: /%c\n", stationSymbol);
+    logSerialPrintf("APRS-Symbol gesetzt: /%c\n", stationSymbol);
     uiDirty = true;
   } else if (settingsSelection == WIFI_MODE_SETTING) {
-    wifiMode = (wifiMode + 1) % 3;
+    if (wifiMode == WLAN_CLIENT) wifiMode = WLAN_AP;
+    else if (wifiMode == WLAN_AP) wifiMode = WLAN_OFF;
+    else if (wifiMode == WLAN_OFF) wifiMode = WIRELESS_BLUETOOTH;
+    else wifiMode = WLAN_CLIENT;
     saveSettings();
     applyWifiMode();
   } else if (settingsSelection == 22) {
@@ -1176,7 +1726,7 @@ void activateSetting() {
     saveSettings();
     if (!aprsIsEnabled) stopAprsIs();
     aprsIsReconnectAt = 0;
-    Serial.printf("APRS-IS %s\n", aprsIsEnabled ? "aktiviert" : "deaktiviert");
+    logSerialPrintf("APRS-IS %s\n", aprsIsEnabled ? "aktiviert" : "deaktiviert");
     uiDirty = true;
   } else if (settingsSelection == KEY_LOCK_SETTING) {
     if (keyLockTimeoutSeconds == 0) keyLockTimeoutSeconds = 10;
@@ -1195,8 +1745,8 @@ void activateSetting() {
 }
 
 void activateSelectedSetting() {
-  if (currentPage == 2) settingsSelection = MAIN_SETTING_ITEMS[settingsMenuSelection];
-  else if (currentPage == 3) {
+  if (currentPage == 3) settingsSelection = MAIN_SETTING_ITEMS[settingsMenuSelection];
+  else if (currentPage == 4) {
     if (detailsSelection < 14) {
       settingsSelection = 5 + detailsSelection;
       activateSetting();
@@ -1220,12 +1770,29 @@ void activateSelectedSetting() {
 }
 
 void commitEdit() {
-  if (currentPage == 2 || currentPage == 3) {
+  if (currentPage == 3 || currentPage == 4) {
     switch (settingsSelection) {
       case 0: if (strlen(editBuffer) >= 3) strncpy(myCallsign, editBuffer, sizeof(myCallsign)); break;
       case 1: if (editBuffer[0]) stationSymbol = editBuffer[0]; break;
       case 2: strncpy(stationComment, editBuffer, sizeof(stationComment) - 1); stationComment[sizeof(stationComment) - 1] = 0; break;
       case 3: strncpy(stationStatus, editBuffer, sizeof(stationStatus) - 1); stationStatus[sizeof(stationStatus) - 1] = 0; break;
+      case 30: {
+        double coordinate;
+        if (!editBuffer[0]) { manualLatitudeSet = false; manualLatitude = 0.0; }
+        else if (parseDecimalDegrees(editBuffer, -90.0, 90.0, coordinate)) {
+          manualLatitude = coordinate; manualLatitudeSet = true;
+        } else showUiNotice("Latitude ungueltig: -90 bis 90");
+        break;
+      }
+      case 31: {
+        double coordinate;
+        if (!editBuffer[0]) { manualLongitudeSet = false; manualLongitude = 0.0; }
+        else if (parseDecimalDegrees(editBuffer, -180.0, 180.0, coordinate)) {
+          manualLongitude = coordinate; manualLongitudeSet = true;
+        } else showUiNotice("Longitude ungueltig: -180 bis 180");
+        break;
+      }
+      case 32: statusBeaconInterval = constrain(atoi(editBuffer), 1, 100); break;
       case 5: smartSlowRateMin = constrain(atoi(editBuffer), 1, 100); break;
       case 6: smartFastRateSec = constrain(atoi(editBuffer), 10, 180); break;
       case 7: smartLowSpeedKmh = constrain(atoi(editBuffer), 2, 30); break;
@@ -1255,6 +1822,13 @@ void commitEdit() {
     if (smartFastRateSec >= smartSlowRateMin * 60)
       smartFastRateSec = max((uint16_t)10, (uint16_t)(smartSlowRateMin * 60 - 1));
     saveSettings();
+    if ((settingsSelection == 30 || settingsSelection == 31) && manualPositionEnabled) {
+      stopAprsIs();
+      aprsIsReconnectAt = 0;
+      aprsIsFilterLat = 999.0;
+      lastBeacon = 0;
+      lastBeaconCourseValid = false;
+    }
     if (settingsSelection == 20 || settingsSelection == 21) applyWifiMode();
     if (settingsSelection == 0) {
       stopAprsIs();
@@ -1269,7 +1843,7 @@ void commitEdit() {
 }
 
 bool transmitMessage(const char *target, const char *body) {
-  if (!target[0] || !body[0]) { Serial.println("Ziel und Nachricht benoetigt."); return false; }
+  if (!target[0] || !body[0]) { logSerialPrintln("Ziel und Nachricht benoetigt."); return false; }
   char padded[10]; memset(padded, ' ', 9); padded[9] = 0;
   memcpy(padded, target, min(strlen(target), (size_t)9));
   char id[8]; snprintf(id, sizeof(id), "%u", nextMessageId++);
@@ -1300,11 +1874,16 @@ void handleWebState() {
   String json;
   json.reserve(50000);
   json += "{\"callsign\":"; appendJsonString(json, myCallsign);
-  bool fix = gps.location.isValid() && gps.location.age() < GPS_STALE_MS;
+  bool fix = currentPositionValid();
+  json += ",\"positionModeManual\":"; json += manualPositionEnabled ? "true" : "false";
+  json += ",\"manualLatitudeSet\":"; json += manualLatitudeSet ? "true" : "false";
+  json += ",\"manualLongitudeSet\":"; json += manualLongitudeSet ? "true" : "false";
+  json += ",\"manualLatitude\":"; json += manualLatitudeSet ? String(manualLatitude, 8) : "null";
+  json += ",\"manualLongitude\":"; json += manualLongitudeSet ? String(manualLongitude, 8) : "null";
   json += ",\"fix\":"; json += fix ? "true" : "false";
-  json += ",\"lat\":"; json += fix ? String(gps.location.lat(), 6) : "0";
-  json += ",\"lon\":"; json += fix ? String(gps.location.lng(), 6) : "0";
-  json += ",\"satellites\":"; json += gps.satellites.isValid() ? String(gps.satellites.value()) : "0";
+  json += ",\"lat\":"; json += fix ? String(currentLatitude(), 6) : "0";
+  json += ",\"lon\":"; json += fix ? String(currentLongitude(), 6) : "0";
+  json += ",\"satellites\":"; json += !manualPositionEnabled && gps.satellites.isValid() ? String(gps.satellites.value()) : "0";
   json += ",\"toneEnabled\":"; json += messageToneEnabled ? "true" : "false";
   json += ",\"batteryValid\":"; json += batteryReadingValid ? "true" : "false";
   json += ",\"batteryVoltage\":"; json += batteryReadingValid ? String(batteryVoltage, 2) : "null";
@@ -1343,9 +1922,9 @@ void handleWebState() {
     json += ",\"lon\":"; json += stations[i].hasPos ? String(stations[i].lon, 6) : "null";
     json += ",\"distanceKm\":";
     if (fix && stations[i].hasPos) {
-      double km = TinyGPSPlus::distanceBetween(gps.location.lat(), gps.location.lng(), stations[i].lat, stations[i].lon) / 1000.0;
+      double km = TinyGPSPlus::distanceBetween(currentLatitude(), currentLongitude(), stations[i].lat, stations[i].lon) / 1000.0;
       json += String(km, 2);
-      double bearing = TinyGPSPlus::courseTo(gps.location.lat(), gps.location.lng(), stations[i].lat, stations[i].lon);
+      double bearing = TinyGPSPlus::courseTo(currentLatitude(), currentLongitude(), stations[i].lat, stations[i].lon);
       json += ",\"bearingDeg\":"; json += String(bearing, 1);
     } else {
       json += "null,\"bearingDeg\":null";
@@ -1407,6 +1986,17 @@ bool parseWebInt(const String &value, int minimum, int maximum, int &result) {
 
 void handleWebSettings() {
   wakeDisplay();
+  String positionMode = webServer.arg("positionModeManual");
+  String manualLatText = webServer.arg("manualLatitude");
+  String manualLonText = webServer.arg("manualLongitude");
+  manualLatText.trim();
+  manualLonText.trim();
+  bool manualMode = positionMode == "1";
+  double parsedManualLat = manualLatitude, parsedManualLon = manualLongitude;
+  bool manualLatProvided = manualLatText.length() > 0;
+  bool manualLonProvided = manualLonText.length() > 0;
+  bool manualLatValid = !manualLatProvided || parseDecimalDegrees(manualLatText.c_str(), -90.0, 90.0, parsedManualLat);
+  bool manualLonValid = !manualLonProvided || parseDecimalDegrees(manualLonText.c_str(), -180.0, 180.0, parsedManualLon);
   String sbEnabled = webServer.arg("smartBeaconEnabled");
   String isEnabled = webServer.arg("aprsIsEnabled");
   String isBeaconEnabled = webServer.arg("aprsIsBeaconEnabled");
@@ -1415,6 +2005,11 @@ void handleWebSettings() {
   String passcode = webServer.arg("aprsIsPasscode");
   String clearPasscode = webServer.arg("clearPasscode");
   host.trim();
+  if ((positionMode != "0" && positionMode != "1") || !manualLatValid || !manualLonValid ||
+      (manualMode && (!manualLatProvided || !manualLonProvided))) {
+    webServer.send(400, "application/json; charset=utf-8", "{\"error\":\"Manuelle Position benoetigt Dezimalgrad: Latitude -90 bis 90, Longitude -180 bis 180.\"}");
+    return;
+  }
   if ((sbEnabled != "0" && sbEnabled != "1") ||
       (isEnabled != "0" && isEnabled != "1") ||
       (isBeaconEnabled != "0" && isBeaconEnabled != "1") ||
@@ -1445,9 +2040,19 @@ void handleWebSettings() {
     return;
   }
 
-  bool reconnectAprsIs = aprsIsEnabled != (isEnabled == "1") || strcmp(aprsIsServer, host.c_str()) != 0 ||
+  bool positionSourceChanged = manualPositionEnabled != manualMode;
+  bool manualCoordinatesChanged = manualMode &&
+      ((manualLatitudeSet != manualLatProvided) || (manualLongitudeSet != manualLonProvided) ||
+       (manualLatProvided && fabs(manualLatitude - parsedManualLat) > 0.00000001) ||
+       (manualLonProvided && fabs(manualLongitude - parsedManualLon) > 0.00000001));
+  bool reconnectAprsIs = positionSourceChanged || manualCoordinatesChanged || aprsIsEnabled != (isEnabled == "1") || strcmp(aprsIsServer, host.c_str()) != 0 ||
       radius != aprsIsRadiusKm || (clearPasscode == "1" && aprsIsPasscode[0]) ||
       (passcode.length() && passcode != aprsIsPasscode);
+  manualPositionEnabled = manualMode;
+  manualLatitudeSet = manualLatProvided;
+  manualLongitudeSet = manualLonProvided;
+  if (manualLatProvided) manualLatitude = parsedManualLat;
+  if (manualLonProvided) manualLongitude = parsedManualLon;
   smartBeaconEnabled = sbEnabled == "1";
   smartSlowRateMin = slow;
   smartFastRateSec = fast;
@@ -1468,6 +2073,12 @@ void handleWebSettings() {
   }
   aprsIsRadiusKm = radius;
   saveSettings();
+  if (positionSourceChanged || manualCoordinatesChanged) {
+    if (positionSourceChanged) applyPositionSource();
+    lastBeacon = 0;
+    lastBeaconCourseValid = false;
+    aprsIsFilterLat = 999.0;
+  }
   if (reconnectAprsIs) {
     stopAprsIs();
     aprsIsReconnectAt = 0;
@@ -1562,7 +2173,7 @@ void serviceWebServer() {
     webServer.begin();
     webServerStarted = true;
     IPAddress ip = wifiMode == WLAN_AP ? WiFi.softAPIP() : WiFi.localIP();
-    Serial.printf("APRS-Webseite: http://%s/\n", ip.toString().c_str());
+    logSerialPrintf("APRS-Webseite: http://%s/\n", ip.toString().c_str());
   }
   if (webServerStarted) webServer.handleClient();
 }
@@ -1571,12 +2182,12 @@ void stopAprsIs() {
   bool wasConnected = aprsIsClient.connected();
   if (wasConnected) {
     aprsIsClient.stop();
-    Serial.println("APRS-IS Verbindung getrennt");
+    logSerialPrintln("APRS-IS Verbindung getrennt");
   }
   aprsIsRxLength = 0;
   aprsIsDiscardLine = false;
   aprsIsFilterLat = 999.0;
-  if (wasConnected && currentPage == 2) uiDirty = true;
+  if (wasConnected && (currentPage == 3 || currentPage == 4)) uiDirty = true;
 }
 
 bool sendAprsIsLine(const char *line) {
@@ -1584,7 +2195,7 @@ bool sendAprsIsLine(const char *line) {
   if (!aprsIsPasscode[0]) {
     static bool warnedReceiveOnly = false;
     if (!warnedReceiveOnly) {
-      Serial.println("APRS-IS: ohne Passcode bleibt der Client empfangsbereit; Senden ist gesperrt");
+      logSerialPrintln("APRS-IS: ohne Passcode bleibt der Client empfangsbereit; Senden ist gesperrt");
       warnedReceiveOnly = true;
     }
     return false;
@@ -1609,7 +2220,7 @@ bool sendOwnPacketToAprsIs(const char *packet) {
   bool isBeacon = *information == '=' || *information == '!' || *information == '/' ||
                   *information == '@' || *information == '>';
   if (isBeacon && !aprsIsBeaconEnabled) {
-    Serial.println("APRS-IS: Positionsbake/Status nicht gesendet (\"Bake auch senden\" ist aus)");
+    logSerialPrintln("APRS-IS: Positionsbake/Status nicht gesendet (\"Bake auch senden\" ist aus)");
     return false;
   }
   const char *destinationEnd = gt + 1;
@@ -1621,14 +2232,14 @@ bool sendOwnPacketToAprsIs(const char *packet) {
                    (int)destinationLength, gt + 1, colon + 1);
   if (n <= 0 || n >= (int)sizeof(line)) return false;
   if (sendAprsIsLine(line)) {
-    Serial.printf("APRS-IS TX (%s): %s\n", isBeacon ? "eigene Bake" : "eigene Nachricht", line);
+    logSerialPrintf("APRS-IS TX (%s): %s\n", isBeacon ? "eigene Bake" : "eigene Nachricht", line);
     return true;
   }
-  if (!aprsIsEnabled) Serial.println("APRS-IS: nicht gesendet (Verbindung ausgeschaltet)");
-  else if (wifiMode != WLAN_CLIENT) Serial.println("APRS-IS: nicht gesendet (Wireless muss auf Client stehen)");
-  else if (!aprsIsClient.connected()) Serial.println("APRS-IS: nicht gesendet (Serververbindung fehlt)");
-  else if (!aprsIsPasscode[0]) Serial.println("APRS-IS: nicht gesendet (Passcode fehlt; Empfang-only)");
-  else Serial.println("APRS-IS: Senden fehlgeschlagen");
+  if (!aprsIsEnabled) logSerialPrintln("APRS-IS: nicht gesendet (Verbindung ausgeschaltet)");
+  else if (wifiMode != WLAN_CLIENT) logSerialPrintln("APRS-IS: nicht gesendet (Wireless muss auf Client stehen)");
+  else if (!aprsIsClient.connected()) logSerialPrintln("APRS-IS: nicht gesendet (Serververbindung fehlt)");
+  else if (!aprsIsPasscode[0]) logSerialPrintln("APRS-IS: nicht gesendet (Passcode fehlt; Empfang-only)");
+  else logSerialPrintln("APRS-IS: Senden fehlgeschlagen");
   return false;
 }
 
@@ -1649,13 +2260,13 @@ void forwardLoRaPacketToAprsIs(const char *source, const char *gt, const char *c
   int n = snprintf(line, sizeof(line), "%s>%.*s,qAR,%s:%s", source,
                    (int)pathLength, gt + 1, myCallsign, info);
   if (n > 0 && n < (int)sizeof(line) && sendAprsIsLine(line))
-    Serial.printf("APRS-IS TX (LoRa-Gateway): %s\n", line);
+    logSerialPrintf("APRS-IS TX (LoRa-Gateway): %s\n", line);
 }
 
 void processAprsIsLine(char *line) {
   if (!line[0]) return;
   if (line[0] == '#') {
-    Serial.printf("APRS-IS: %.110s\n", line);
+    logSerialPrintf("APRS-IS: %.110s\n", line);
     return;
   }
   const char *gt = strchr(line, '>');
@@ -1688,7 +2299,7 @@ void serviceAprsIs() {
   bool isConnected = aprsIsClient.connected();
   if (isConnected != aprsIsUiConnected) {
     aprsIsUiConnected = isConnected;
-    if (currentPage == 2) uiDirty = true;
+    if (currentPage == 3 || currentPage == 4) uiDirty = true;
   }
   bool networkAvailable = aprsIsEnabled && wifiMode == WLAN_CLIENT && WiFi.status() == WL_CONNECTED;
   if (!networkAvailable) {
@@ -1696,13 +2307,13 @@ void serviceAprsIs() {
     return;
   }
 
-  bool positionValid = gps.location.isValid() && gps.location.age() < GPS_STALE_MS;
+  bool positionValid = currentPositionValid();
   if (aprsIsClient.connected() && positionValid && aprsIsFilterLat != 999.0) {
     double movedKm = TinyGPSPlus::distanceBetween(aprsIsFilterLat, aprsIsFilterLon,
-                                                  gps.location.lat(), gps.location.lng()) / 1000.0;
+                                                  currentLatitude(), currentLongitude()) / 1000.0;
     const double moveThresholdKm = 1.0;
     if (movedKm >= moveThresholdKm) {
-      Serial.println("APRS-IS Radiusfilter wird mit neuer GPS-Position aktualisiert");
+      logSerialPrintln("APRS-IS Radiusfilter wird mit neuer Positionsquelle aktualisiert");
       stopAprsIs();
       aprsIsReconnectAt = 0;
     }
@@ -1714,20 +2325,20 @@ void serviceAprsIs() {
     aprsIsReconnectAt = now + 10000;
     if (!positionValid) {
       if (now - aprsIsLastStatusAt > 30000) {
-        Serial.println("APRS-IS wartet auf aktuellen GPS-Fix fuer den Radiusfilter");
+        logSerialPrintln("APRS-IS wartet auf eine gueltige Positionsquelle fuer den Radiusfilter");
         aprsIsLastStatusAt = now;
       }
       return;
     }
-    Serial.printf("APRS-IS verbinde mit %s:14580\n", aprsIsServer);
+    logSerialPrintf("APRS-IS verbinde mit %s:14580\n", aprsIsServer);
     aprsIsClient.setConnectionTimeout(5000);
     if (!aprsIsClient.connect(aprsIsServer, 14580, 5000)) {
-      Serial.println("APRS-IS Verbindung fehlgeschlagen; neuer Versuch in 10 s");
+      logSerialPrintln("APRS-IS Verbindung fehlgeschlagen; neuer Versuch in 10 s");
       return;
     }
     aprsIsClient.setNoDelay(true);
-    aprsIsFilterLat = gps.location.lat();
-    aprsIsFilterLon = gps.location.lng();
+    aprsIsFilterLat = currentLatitude();
+    aprsIsFilterLon = currentLongitude();
     char login[220];
     snprintf(login, sizeof(login), "user %s pass %s vers TDeckLoRa 1.0 filter r/%.5f/%.5f/%u",
              myCallsign, aprsIsPasscode[0] ? aprsIsPasscode : "-1",
@@ -1735,9 +2346,9 @@ void serviceAprsIs() {
     aprsIsClient.print(login);
     aprsIsClient.print("\r\n");
     aprsIsReconnectAt = millis() + 10000;
-    Serial.printf("APRS-IS Anmeldung gesendet | Filter %u km | Passcode %s\n",
+    logSerialPrintf("APRS-IS Anmeldung gesendet | Filter %u km | Passcode %s\n",
                   aprsIsRadiusKm, aprsIsPasscode[0] ? "gesetzt" : "Empfang-only (-1)");
-    if (currentPage == 2) uiDirty = true;
+    if (currentPage == 3 || currentPage == 4) uiDirty = true;
   }
 
   uint16_t processed = 0;
@@ -1798,18 +2409,18 @@ void handleKey(char key) {
     stationDetailsOpen = false; uiDirty = true;
   } else if (key == '\r' || key == '\n') {
     if (currentPage == 0 && stationCount) { stationDetailsOpen = !stationDetailsOpen; uiDirty = true; }
-    else if (currentPage == 1) { composeStage = 1; composeTo[0] = composeText[0] = 0; uiDirty = true; }
-    else if (currentPage == 2 || currentPage == 3) activateSelectedSetting();
-  } else if (currentPage == 1 && (key == 'm' || key == 'M')) {
+    else if (currentPage == 2) { composeStage = 1; composeTo[0] = composeText[0] = 0; uiDirty = true; }
+    else if (currentPage == 3 || currentPage == 4) activateSelectedSetting();
+  } else if (currentPage == 2 && (key == 'm' || key == 'M')) {
     composeStage = 1; composeTo[0] = composeText[0] = 0; uiDirty = true;
-  } else if (currentPage == 1 && (key == 'r' || key == 'R')) {
+  } else if (currentPage == 2 && (key == 'r' || key == 'R')) {
     startReplyToSelectedMessage();
-  } else if (currentPage == 1 && (key == 'd' || key == 'D') && messageCount) {
+  } else if (currentPage == 2 && (key == 'd' || key == 'D') && messageCount) {
     if (deleteMessageAt(messageCount - 1 - messageSelection)) showUiNotice("Nachricht geloescht");
   } else if (currentPage == 0 && (key == 'd' || key == 'D') && stationCount) {
     int stationOrder[MAX_STATIONS]; getStationOrderNewestFirst(stationOrder);
     if (deleteStationAt(stationOrder[stationSelection])) { stationDetailsOpen = false; showUiNotice("Station geloescht"); }
-  } else if (key >= '1' && key <= '4') { currentPage = key - '1'; stationDetailsOpen = false; uiDirty = true; }
+  } else if (key >= '1' && key <= '6') { currentPage = key - '1'; stationDetailsOpen = false; uiDirty = true; }
 }
 
 void handleTrackball(int dx, int dy, bool click) {
@@ -1823,25 +2434,31 @@ void handleTrackball(int dx, int dy, bool click) {
   if (editMode) { if (click) commitEdit(); return; }
   if (composeStage) { if (click) { composeStage = 0; composeTo[0] = composeText[0] = 0; uiDirty = true; } return; }
   // Trackball sensors may emit a short burst of edges for one movement.
-  // Limit page navigation to one step per deliberate movement interval.
+  // Keep horizontal page changes slower and less sensitive than vertical scrolling.
   bool changed = false;
-  if (dx && millis() - lastPageChange >= 350) {
-    if (dx < 0) currentPage = (currentPage + 3) % 4;
-    else currentPage = (currentPage + 1) % 4;
+  if (dx && millis() - lastPageChange >= PAGE_CHANGE_DEBOUNCE_MS) {
+    if (dx < 0) currentPage = (currentPage + 5) % 6;
+    else currentPage = (currentPage + 1) % 6;
     stationDetailsOpen = false;
     lastPageChange = millis();
     changed = true;
   }
   if (dy != 0) {
     if (currentPage == 0 && stationCount) { int old = stationSelection; stationSelection = constrain((int)stationSelection - dy, 0, stationCount - 1); changed |= old != stationSelection; }
-    if (currentPage == 1 && messageCount) { int old = messageSelection; messageSelection = constrain((int)messageSelection - dy, 0, messageCount - 1); changed |= old != messageSelection; }
-    if (currentPage == 2) { int old = settingsMenuSelection; settingsMenuSelection = constrain((int)settingsMenuSelection - dy, 0, MAIN_SETTING_COUNT - 1); changed |= old != settingsMenuSelection; }
-    if (currentPage == 3) { int old = detailsSelection; detailsSelection = constrain((int)detailsSelection - dy, 0, DETAIL_SETTING_COUNT - 1); changed |= old != detailsSelection; }
+    if (currentPage == 2 && messageCount) { int old = messageSelection; messageSelection = constrain((int)messageSelection - dy, 0, messageCount - 1); changed |= old != messageSelection; }
+    if (currentPage == 3) { int old = settingsMenuSelection; settingsMenuSelection = constrain((int)settingsMenuSelection - dy, 0, MAIN_SETTING_COUNT - 1); changed |= old != settingsMenuSelection; }
+    if (currentPage == 4) { int old = detailsSelection; detailsSelection = constrain((int)detailsSelection - dy, 0, DETAIL_SETTING_COUNT - 1); changed |= old != detailsSelection; }
+    if (currentPage == 5) {
+      int maxOffset = max(0, (int)currentSerialLogCount() - SERIAL_LOG_VISIBLE_LINES);
+      int old = logScrollOffset;
+      logScrollOffset = constrain((int)logScrollOffset + dy, 0, maxOffset);
+      changed |= old != logScrollOffset;
+    }
   }
   if (click) {
     if (currentPage == 0 && stationCount) { stationDetailsOpen = !stationDetailsOpen; changed = true; }
-    else if (currentPage == 1 && !composeStage) { startReplyToSelectedMessage(); changed = true; }
-    else if ((currentPage == 2 || currentPage == 3) && !editMode) { activateSelectedSetting(); changed = true; }
+    else if (currentPage == 2 && !composeStage) { startReplyToSelectedMessage(); changed = true; }
+    else if ((currentPage == 3 || currentPage == 4) && !editMode) { activateSelectedSetting(); changed = true; }
     else if (editMode) { commitEdit(); changed = true; }
   }
   if (changed) uiDirty = true;
@@ -1912,7 +2529,7 @@ void pollTrackball() {
     releaseCandidateAt = 0;
     if (!longPressHandled && clickStartedPage == 0 && millis() - clickStartedAt >= 2000) {
       longPressHandled = true;
-      Serial.println("Trackball-Langdruck: manuelle Positionsbake");
+      logSerialPrintln("Trackball-Langdruck: manuelle Positionsbake");
       sendBeacon(true);
     }
   } else if (clickTracking) {
@@ -1933,7 +2550,7 @@ void drawHeader(const char *title) {
   display->setTextSize(1); display->setTextColor(C_MUTED, C_PANEL);
   drawBatteryIndicator();
   display->setTextSize(1); display->setTextColor(C_MUTED, C_PANEL);
-  display->setCursor(294, 12); display->printf("%u/4", currentPage + 1);
+  display->setCursor(294, 12); display->printf("%u/6", currentPage + 1);
   display->drawFastHLine(0, 36, 320, C_CYAN);
 }
 
@@ -1950,7 +2567,11 @@ void drawFooter() {
   display->drawFastHLine(0, 214, 320, C_PANEL);
   display->setTextSize(1); display->setTextColor(C_MUTED, C_BG);
   display->setCursor(7, 222);
-  if (gps.location.isValid() && gps.location.age() < GPS_STALE_MS)
+  if (manualPositionEnabled && manualPositionValid())
+    display->printf("Manuell %.4f,%.4f | %s", manualLatitude, manualLongitude, myCallsign);
+  else if (manualPositionEnabled)
+    display->printf("Manuelle Position fehlt | %s", myCallsign);
+  else if (currentPositionValid())
     display->printf("GPS %lu sat | %s", (unsigned long)gps.satellites.value(), myCallsign);
   else display->printf("GPS kein Fix | %s", myCallsign);
   display->setCursor(225, 222); display->print("< > Seite");
@@ -2028,7 +2649,7 @@ void handleLockedKey(char key) {
     keyLockSequenceStage = 0;
     keyLockPromptUntil = 0;
     lastPhysicalInputAt = now;
-    Serial.println("Tastensperre entsperrt");
+    logSerialPrintln("Tastensperre entsperrt");
   } else {
     keyLockSequenceStage = 0;
   }
@@ -2043,7 +2664,7 @@ void serviceKeyLock() {
     keyLockSequenceStage = 0;
     keyLockPromptUntil = now + 3000;
     uiDirty = true;
-    Serial.printf("Tastensperre aktiv nach %u s\n", keyLockTimeoutSeconds);
+    logSerialPrintf("Tastensperre aktiv nach %u s\n", keyLockTimeoutSeconds);
   }
   if (keyLockSequenceStage == 1 && (int32_t)(now - keyLockSequenceDeadline) >= 0) {
     keyLockSequenceStage = 0;
@@ -2056,7 +2677,7 @@ void serviceKeyLock() {
 }
 
 uint8_t batteryPercentFromVoltage(float voltage) {
-  static const uint16_t millivolts[] = {3300, 3500, 3600, 3700, 3750, 3800, 3850, 3900, 4000, 4100, 4200};
+  static const uint16_t millivolts[] = {3300, 3500, 3600, 3700, 3750, 3800, 3850, 3900, 3950, 3975, 4000};
   static const uint8_t percentages[] = {0, 5, 10, 20, 30, 40, 50, 60, 75, 90, 100};
   uint16_t mv = (uint16_t)(voltage * 1000.0f + 0.5f);
   if (mv <= millivolts[0]) return 0;
@@ -2092,7 +2713,7 @@ void applyBatteryCpuFrequency() {
   else if (activeCpuFrequencyMhz == 80 && batteryPercent > 30) targetFrequency = 160;
   if (targetFrequency != activeCpuFrequencyMhz && setCpuFrequencyMhz(targetFrequency)) {
     activeCpuFrequencyMhz = getCpuFrequencyMhz();
-    Serial.printf("CPU-Takt angepasst: %lu MHz bei Akku %u%%\n",
+    logSerialPrintf("CPU-Takt angepasst: %lu MHz bei Akku %u%%\n",
                   (unsigned long)activeCpuFrequencyMhz, batteryPercent);
   }
 }
@@ -2140,9 +2761,9 @@ void drawStations() {
     display->setTextSize(1); display->setTextColor(selected ? C_YELLOW : C_WHITE, selected ? C_PANEL : C_BG);
     display->setCursor(9, y); display->print(stations[i].call);
     if (stations[i].hasPos) {
-      if (gps.location.isValid() && gps.location.age() < GPS_STALE_MS) {
-        double km = TinyGPSPlus::distanceBetween(gps.location.lat(), gps.location.lng(), stations[i].lat, stations[i].lon) / 1000.0;
-        double deg = TinyGPSPlus::courseTo(gps.location.lat(), gps.location.lng(), stations[i].lat, stations[i].lon);
+      if (currentPositionValid()) {
+        double km = TinyGPSPlus::distanceBetween(currentLatitude(), currentLongitude(), stations[i].lat, stations[i].lon) / 1000.0;
+        double deg = TinyGPSPlus::courseTo(currentLatitude(), currentLongitude(), stations[i].lat, stations[i].lon);
         display->setCursor(130, y); if (km < 10) display->printf("%.2f km", km); else display->printf("%.1f km", km);
         display->setCursor(235, y); display->printf("%03.0f deg", deg);
       } else {
@@ -2155,6 +2776,101 @@ void drawStations() {
       display->setTextColor(C_MUTED, selected ? C_PANEL : C_BG); display->setCursor(130, y); display->print("keine Position");
     }
   }
+  drawFooter();
+}
+
+void drawStationMap() {
+  drawHeader("Rasterkarte");
+  const bool ownFix = currentPositionValid();
+  uint8_t positioned = 0;
+  double centerLat = 0.0, centerLon = 0.0;
+  for (uint8_t i = 0; i < stationCount; ++i) {
+    if (!stations[i].hasPos) continue;
+    centerLat += stations[i].lat;
+    centerLon += stations[i].lon;
+    ++positioned;
+  }
+  if (ownFix) {
+    centerLat = currentLatitude();
+    centerLon = currentLongitude();
+  } else if (positioned) {
+    centerLat /= positioned;
+    centerLon /= positioned;
+  } else {
+    display->setTextSize(2); display->setTextColor(C_WHITE, C_BG);
+    display->setCursor(35, 102); display->print("Keine Positionsdaten");
+    display->setTextSize(1); display->setTextColor(C_MUTED, C_BG);
+    display->setCursor(50, 128); display->print("Warte auf GPS oder Positionsbaken");
+    drawFooter();
+    return;
+  }
+
+  const int left = 25, right = 295, top = 49, bottom = 190;
+  const int centerX = (left + right) / 2, centerY = (top + bottom) / 2;
+  const double kmPerDegreeLat = 111.32;
+  const double kmPerDegreeLon = 111.32 * cos(centerLat * PI / 180.0);
+  double extentX = 1.0, extentY = 1.0; // Keep a useful local scale when positions overlap.
+  for (uint8_t i = 0; i < stationCount; ++i) {
+    if (!stations[i].hasPos) continue;
+    double east = (stations[i].lon - centerLon) * kmPerDegreeLon;
+    double north = (stations[i].lat - centerLat) * kmPerDegreeLat;
+    extentX = max(extentX, fabs(east));
+    extentY = max(extentY, fabs(north));
+  }
+  double scale = min((right - centerX - 10) / extentX, (centerY - top - 10) / extentY);
+  if (ownFix) {
+    double east = (currentLongitude() - centerLon) * kmPerDegreeLon;
+    double north = (currentLatitude() - centerLat) * kmPerDegreeLat;
+    extentX = max(extentX, fabs(east));
+    extentY = max(extentY, fabs(north));
+  }
+
+  display->drawRect(left, top, right - left, bottom - top, C_MUTED);
+  for (int x = left + 54; x < right; x += 54) display->drawFastVLine(x, top, bottom - top, C_PANEL);
+  for (int y = top + 35; y < bottom; y += 35) display->drawFastHLine(left, y, right - left, C_PANEL);
+  display->drawFastVLine(centerX, top, bottom - top, C_MUTED);
+  display->drawFastHLine(left, centerY, right - left, C_MUTED);
+  display->setTextSize(1); display->setTextColor(C_WHITE, C_BG);
+  display->setCursor(281, 52); display->print("N");
+  display->drawFastVLine(285, 63, 12, C_WHITE);
+  display->drawLine(282, 67, 285, 63, C_WHITE);
+  display->drawLine(288, 67, 285, 63, C_WHITE);
+
+  if (ownFix) {
+    display->fillCircle(centerX, centerY, 4, C_YELLOW);
+    display->drawFastHLine(centerX - 7, centerY, 15, C_YELLOW);
+    display->drawFastVLine(centerX, centerY - 7, 15, C_YELLOW);
+    display->setTextSize(1); display->setTextColor(C_YELLOW, C_BG);
+    display->setCursor(centerX + 7, centerY - 10); display->print("Ich");
+  }
+  for (uint8_t i = 0; i < stationCount; ++i) {
+    if (!stations[i].hasPos) continue;
+    double east = (stations[i].lon - centerLon) * kmPerDegreeLon;
+    double north = (stations[i].lat - centerLat) * kmPerDegreeLat;
+    int x = centerX + (int)lround(east * scale);
+    int y = centerY - (int)lround(north * scale);
+    if (x < left + 2 || x > right - 2 || y < top + 2 || y > bottom - 2) continue;
+    display->fillCircle(x, y, 3, C_GREEN);
+    display->setTextSize(1); display->setTextColor(C_WHITE, C_BG);
+    int labelX = x > right - 60 ? x - 56 : x + 5;
+    int labelY = constrain(y - 4, top + 2, bottom - 9);
+    display->setCursor(labelX, labelY); display->printf("%.9s", stations[i].call);
+  }
+
+  double scaleKm = 0.5;
+  const double candidates[] = {0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500};
+  for (double candidate : candidates) {
+    if (candidate * scale <= 58) scaleKm = candidate;
+    else break;
+  }
+  int barWidth = max(8, (int)lround(scaleKm * scale));
+  display->drawFastHLine(9, 202, barWidth, C_WHITE);
+  display->drawFastVLine(9, 199, 7, C_WHITE);
+  display->drawFastVLine(9 + barWidth, 199, 7, C_WHITE);
+  display->setTextSize(1); display->setTextColor(C_WHITE, C_BG);
+  display->setCursor(13 + barWidth, 198); display->printf("%.1f km", scaleKm);
+  display->setTextColor(C_MUTED, C_BG);
+  display->setCursor(133, 202); display->printf("Mitte %.4f, %.4f", centerLat, centerLon);
   drawFooter();
 }
 
@@ -2193,12 +2909,12 @@ void drawMessages() {
 void drawSettings() {
   drawHeader("Optionen");
   static const char *labels[] = {
-    "Rufzeichen", "Symbol", "Kommentar", "Status", "SmartBeacon",
-    "Slow rate min", "Fast rate s", "Low speed km/h", "High speed km/h",
-    "Turn angle deg", "Turn slope", "Turn time s", "Telefon /$", "Auto />",
-    "Van /v", "LKW /k", "Mensch /[", "Trecker /F", "Schiff /s",
-    "Wireless", "WLAN SSID", "WLAN Passwort", "Nachrichtenton", "Akku im Status", "APRS-IS",
-    "", "", "", "Tastensperre"
+    "Rufzeichen:", "Symbol:", "Kommentar:", "Status:", "SmartBeacon:",
+    "Slow rate min:", "Fast rate s:", "Low speed km/h:", "High speed km/h:",
+    "Turn angle deg:", "Turn slope:", "Turn time s:", "Telefon /$:", "Auto />:",
+    "Van /v:", "LKW /k:", "Mensch /[:", "Trecker /F:", "Schiff /s:",
+    "Wireless:", "WLAN SSID:", "WLAN Passwort:", "Nachrichtenton:", "Akku im Status:", "APRS-IS:",
+    "", "", "", "Tastensperre:", "Position:", "Latitude:", "Longitude:", "Status Intervall:"
   };
   uint8_t first = settingsMenuSelection > 4 ? settingsMenuSelection - 4 : 0;
   for (int row = 0; row < 5 && first + row < MAIN_SETTING_COUNT; ++row) {
@@ -2216,11 +2932,15 @@ void drawSettings() {
       case 2: display->printf("%.18s", stationComment); break;
       case 3: display->printf("%.18s", stationStatus); break;
       case 4: display->print(smartBeaconEnabled ? "AN" : "AUS"); break;
+      case 29: display->print(manualPositionEnabled ? "Manuell" : "GPS"); break;
+      case 30: if (manualLatitudeSet) display->printf("%.8f", manualLatitude); else display->print("Eingeben"); break;
+      case 31: if (manualLongitudeSet) display->printf("%.8f", manualLongitude); else display->print("Eingeben"); break;
       case 19: display->print(wifiModeName()); break;
       case 20: display->printf("%.18s", wifiSsid); break;
       case 21: display->print(wifiPassword[0] ? "********" : "(leer)"); break;
       case 22: display->print(messageToneEnabled ? "AN" : "AUS"); break;
       case 23: display->print(batteryStatusEnabled ? "AN" : "AUS"); break;
+      case 32: display->printf("%u Baken", statusBeaconInterval); break;
       case APRSIS_SETTING:
         if (!aprsIsEnabled) display->print("AUS");
         else if (wifiMode != WLAN_CLIENT) display->print("WLAN Client!");
@@ -2234,7 +2954,13 @@ void drawSettings() {
     }
     if (i == 19) {
       String ipLine;
-      if (wifiMode == WLAN_AP && WiFi.getMode() == WIFI_AP)
+      if (wifiMode == WIRELESS_BLUETOOTH && bleStarted) {
+        char pinText[32];
+        snprintf(pinText, sizeof(pinText), "BLE PIN: %06lu | %s", (unsigned long)blePairingPin,
+                 bleConnected ? "verbunden" : "bereit");
+        ipLine = pinText;
+      } else if (wifiMode == WIRELESS_BLUETOOTH) ipLine = "BLE-TNC nicht gestartet";
+      else if (wifiMode == WLAN_AP && WiFi.getMode() == WIFI_AP)
         ipLine = String("IP: ") + WiFi.softAPIP().toString();
       else if (wifiMode == WLAN_CLIENT && WiFi.status() == WL_CONNECTED)
         ipLine = String("IP: ") + WiFi.localIP().toString();
@@ -2260,10 +2986,10 @@ void drawSettings() {
 void drawDetails() {
   drawHeader("Details");
   static const char *labels[DETAIL_SETTING_COUNT] = {
-    "Slow rate min", "Fast rate s", "Low speed km/h", "High speed km/h",
-    "Turn angle deg", "Turn slope", "Turn time s", "Telefon /$", "Auto />",
-    "Van /v", "LKW /k", "Mensch /[", "Trecker /F", "Schiff /s",
-    "Tempo", "Hoehe", "Genauigkeit", "Bake auch senden", "Server", "Passcode", "Umkreis km", "RX-Gate"
+    "Slow rate min:", "Fast rate s:", "Low speed km/h:", "High speed km/h:",
+    "Turn angle deg:", "Turn slope:", "Turn time s:", "Telefon /$:", "Auto />:",
+    "Van /v:", "LKW /k:", "Mensch /[:", "Trecker /F:", "Schiff /s:",
+    "Tempo:", "Hoehe:", "Genauigkeit:", "Bake auch senden:", "Server:", "Passcode:", "Umkreis km:", "RX-Gate:"
   };
   uint8_t section = detailsSelection < 7 ? 0 : (detailsSelection < 14 ? 1 : (detailsSelection < 17 ? 2 : 3));
   uint8_t sectionStart = section == 0 ? 0 : (section == 1 ? 7 : (section == 2 ? 14 : 17));
@@ -2327,12 +3053,38 @@ void drawDetails() {
   drawFooter();
 }
 
+void drawSerialLog() {
+  drawHeader("Log");
+  uint8_t count = currentSerialLogCount();
+  int maxOffset = max(0, (int)count - SERIAL_LOG_VISIBLE_LINES);
+  logScrollOffset = constrain((int)logScrollOffset, 0, maxOffset);
+  int first = max(0, (int)count - SERIAL_LOG_VISIBLE_LINES - (int)logScrollOffset);
+  int shown = min((int)SERIAL_LOG_VISIBLE_LINES, (int)count - first);
+  if (!count) {
+    display->setTextSize(1); display->setTextColor(C_MUTED, C_BG);
+    display->setCursor(10, 55); display->print("Noch keine Logmeldungen.");
+  }
+  for (int row = 0; row < shown; ++row) {
+    char line[SERIAL_LOG_LINE_CHARS];
+    if (!copySerialLogLine(first + row, line, sizeof(line))) continue;
+    display->setTextSize(1); display->setTextColor(C_WHITE, C_BG);
+    drawWrappedStationText(line, 8, 43 + row * 40, 50, 3);
+  }
+  display->setTextSize(1); display->setTextColor(C_MUTED, C_BG);
+  display->setCursor(8, 202);
+  if (shown) display->printf("Zeilen %d-%d/%u | Trackball hoch/runter", first + 1, first + shown, count);
+  else display->print("Trackball hoch/runter: Verlauf");
+  drawFooter();
+}
+
 void drawUi() {
   if (!displayAwake) return;
   if (currentPage == 0) drawStations();
-  else if (currentPage == 1) drawMessages();
-  else if (currentPage == 2) drawSettings();
-  else drawDetails();
+  else if (currentPage == 1) drawStationMap();
+  else if (currentPage == 2) drawMessages();
+  else if (currentPage == 3) drawSettings();
+  else if (currentPage == 4) drawDetails();
+  else drawSerialLog();
   if (uiNotice[0] && (int32_t)(millis() - uiNoticeUntil) < 0) {
     display->fillRoundRect(56, 178, 208, 30, 5, C_GREEN);
     display->setTextSize(2); display->setTextColor(C_WHITE, C_GREEN);
@@ -2357,37 +3109,37 @@ void setup() {
   setCpuFrequencyMhz(160);
   Serial.begin(115200);
   delay(250);
-  Serial.printf("BOOT: setup gestartet | CPU %u MHz\n", (unsigned)getCpuFrequencyMhz());
-  Serial.println("BOOT: GPIO10 vorbereiten");
+  logSerialPrintf("BOOT: setup gestartet | CPU %u MHz\n", (unsigned)getCpuFrequencyMhz());
+  logSerialPrintln("BOOT: GPIO10 vorbereiten");
   pinMode(PIN_POWER, OUTPUT); digitalWrite(PIN_POWER, HIGH);
   pinMode(PIN_BATTERY_ADC, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_BATTERY_ADC, ADC_11db);
   updateBatteryReading();
-  Serial.println("BOOT: GPIO10 HIGH gesetzt");
+  logSerialPrintln("BOOT: GPIO10 HIGH gesetzt");
   delay(200);
-  Serial.println("BOOT: Peripherie-Strom an");
+  logSerialPrintln("BOOT: Peripherie-Strom an");
   audioI2S.setPins(PIN_I2S_BCK, PIN_I2S_WS, PIN_I2S_DOUT);
   audioReady = audioI2S.begin(I2S_MODE_STD, 28000, I2S_DATA_BIT_WIDTH_16BIT,
                               I2S_SLOT_MODE_STEREO);
-  Serial.printf("I2S Audio: %s\n", audioReady ? "bereit" : "nicht verfuegbar");
+  logSerialPrintf("I2S Audio: %s\n", audioReady ? "bereit" : "nicht verfuegbar");
   pinMode(PIN_TFT_CS, OUTPUT); digitalWrite(PIN_TFT_CS, HIGH);
   pinMode(PIN_SD_CS, OUTPUT); digitalWrite(PIN_SD_CS, HIGH);
   pinMode(PIN_LORA_CS, OUTPUT); digitalWrite(PIN_LORA_CS, HIGH);
   SPI.begin(PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI, PIN_LORA_CS);
-  Serial.println("BOOT: SPI bereit");
+  logSerialPrintln("BOOT: SPI bereit");
   initializeMessageStorage();
   loadSettings();
-  Serial.println("BOOT: Einstellungen geladen");
+  logSerialPrintln("BOOT: Einstellungen geladen");
   pinMode(PIN_TFT_BL, OUTPUT); digitalWrite(PIN_TFT_BL, HIGH);
   displayAwake = true;
   lastDisplayActivity = millis();
-  Serial.println("TFT_eSPI init startet");
+  logSerialPrintln("TFT_eSPI init startet");
   display->init();
   displayInitialized = true;
   display->setRotation(1); // Setup210: portrait panel rotated to 320x240 landscape
   display->setTextFont(1); // Explicitly select TFT_eSPI's built-in GLCD font
-  Serial.println("TFT_eSPI init abgeschlossen");
+  logSerialPrintln("TFT_eSPI init abgeschlossen");
   display->fillScreen(0xF800); delay(120);
   display->fillScreen(0x07E0); delay(120);
   display->fillScreen(0x001F); delay(120);
@@ -2397,7 +3149,7 @@ void setup() {
   Wire.requestFrom((uint8_t)KEYBOARD_ADDR, (uint8_t)1);
   bool keyboardOnline = Wire.available();
   while (Wire.available()) Wire.read();
-  Serial.println(keyboardOnline ? "Tastatur-I2C: online" : "Tastatur-I2C: keine Antwort");
+  logSerialPrintln(keyboardOnline ? "Tastatur-I2C: online" : "Tastatur-I2C: keine Antwort");
   setKeyboardBacklight(0);
   pinMode(PIN_TRACK_UP, INPUT_PULLUP); pinMode(PIN_TRACK_RIGHT, INPUT_PULLUP);
   pinMode(PIN_TRACK_DOWN, INPUT_PULLUP); pinMode(PIN_TRACK_LEFT, INPUT_PULLUP);
@@ -2407,10 +3159,9 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_TRACK_DOWN), onTrackDown, FALLING);
   attachInterrupt(digitalPinToInterrupt(PIN_TRACK_LEFT), onTrackLeft, FALLING);
   attachInterrupt(digitalPinToInterrupt(PIN_TRACK_CLICK), onTrackClick, FALLING);
-  // T-Deck Plus MIA-M10Q UART: GPS TX -> ESP32 GPIO44 (RX), GPS RX <- GPIO43 (TX).
-  gpsSerial.begin(38400, SERIAL_8N1, 44, 43);
-  Serial.printf("GPS UART gestartet: RX=44 TX=43 @ 38400 Baud\n");
-  Serial.printf("LoRa APRS | %s | %.3f MHz | SF%u/BW%.0f\n", myCallsign, LORA_MHZ, LORA_SF, LORA_BW_KHZ);
+  // T-Deck Plus MIA-M10Q UART is only opened while the selected position source is GPS.
+  applyPositionSource();
+  logSerialPrintf("LoRa APRS | %s | %.3f MHz | SF%u/BW%.0f\n", myCallsign, LORA_MHZ, LORA_SF, LORA_BW_KHZ);
   // RadioLib 8.x takes a ConfigLoRa_t object. Frequencies/bandwidth are Hz.
   ConfigLoRa_t loraConfig;
   loraConfig.frequency = (uint32_t)(LORA_MHZ * 1000000.0f + 0.5f);
@@ -2420,12 +3171,12 @@ void setup() {
   loraConfig.syncWord = LORA_SYNC_WORD;
   loraConfig.power = LORA_TX_DBM;
   int state = radio.begin(loraConfig);
-  if (state != RADIOLIB_ERR_NONE) { Serial.printf("Radio init failed: %d\n", state); while (true) delay(1000); }
+  if (state != RADIOLIB_ERR_NONE) { logSerialPrintf("Radio init failed: %d\n", state); while (true) delay(1000); }
   radio.setDio1Action(onDio1);
   radio.startReceive();
   configureWebRoutes();
   applyWifiMode();
-  Serial.println("LoRa APRS bereit. Trackball links/rechts wechselt Seiten; Tastatur bedient Eingaben.");
+  logSerialPrintln("LoRa APRS bereit. Trackball links/rechts wechselt Seiten; Tastatur bedient Eingaben.");
   lastPhysicalInputAt = millis();
   uiDirty = true; drawUi();
   printGpsStatus();
@@ -2433,7 +3184,25 @@ void setup() {
 
 void loop() {
   if (millis() - lastBatteryRead >= 5000) updateBatteryReading();
-  while (gpsSerial.available()) gps.encode(gpsSerial.read());
+  if (gpsUartStarted) {
+    while (gpsSerial.available()) {
+      int value = gpsSerial.read();
+      if (manualPositionEnabled) continue; // Drain UART, but ignore GPS in manual mode.
+      uint8_t c = (uint8_t)value;
+      gps.encode(c);
+      if (gpsRawOutputEnabled) {
+        if (c == '\n') {
+          gpsDebugLine[gpsDebugIndex] = '\0';
+          if (strstr(gpsDebugLine, "GGA") || strstr(gpsDebugLine, "RMC"))
+            logSerialPrintf("GPS Rohdaten: %s\n", gpsDebugLine);
+          gpsDebugIndex = 0;
+        } else if (gpsDebugIndex < sizeof(gpsDebugLine) - 1) {
+          gpsDebugLine[gpsDebugIndex++] = (char)c;
+        }
+      }
+      if (gps.location.isUpdated() && gps.location.isValid()) gpsFreshFixAfterResume = true;
+    }
+  }
   serviceKeyLock();
   pollKeyboard();
   pollTrackball();
@@ -2442,10 +3211,10 @@ void loop() {
     if (status != lastWifiStatus) {
       lastWifiStatus = status;
       if (status == WL_CONNECTED)
-        Serial.printf("WLAN verbunden | IP %s\n", WiFi.localIP().toString().c_str());
+        logSerialPrintf("WLAN verbunden | IP %s\n", WiFi.localIP().toString().c_str());
       else
-        Serial.println("WLAN-Client noch nicht verbunden");
-      if (currentPage == 2) uiDirty = true;
+        logSerialPrintln("WLAN-Client noch nicht verbunden");
+      if (currentPage == 3 || currentPage == 4) uiDirty = true;
     }
   } else {
     lastWifiStatus = -1;
@@ -2464,11 +3233,13 @@ void loop() {
       int state = radio.readData(buffer, len);
       if (state == RADIOLIB_ERR_NONE) {
         buffer[len] = 0; ++rxCount;
+        notifyBleKiss(buffer, len);
         showPacket((char *)buffer, radio.getRSSI(), radio.getSNR());
       }
     }
     radio.startReceive();
   }
+  serviceBleKiss();
   serviceMessageBeep();
   serviceBeaconing();
   serviceWebServer();
