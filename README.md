@@ -56,7 +56,7 @@ Arduino-IDE-Sketch mit fünf Displayseiten, darunter eine lokale Rasterkarte, Ta
 5. Wähle **ESP32S3 Dev Module**. Stelle unter **Werkzeuge** ein: **Flash Size: 16MB (128Mb)**, **PSRAM: OPI PSRAM** und **Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)**. Zusätzlich empfohlen: **USB CDC On Boot: Enabled** und **USB Mode: Hardware CDC and JTAG**. Der Sketch setzt die CPU beim Start auf 160 MHz.
 6. Lade den Sketch hoch. Bei Upload-Problemen Trackball-Mitte gedrückt halten und USB verbinden, dann hochladen und Reset drücken.
 
-Rufzeichen, Symbol, Kommentar und Status änderst du über die Einstellungsseite am Gerät. Der Startwert des Rufzeichens ist `DK8HC-11`.
+Rufzeichen, Symbol, Kommentar und Status änderst du über die Einstellungsseite am Gerät. Der Startwert des Rufzeichens ist `N0CALL-7`.
 
 SmartBeaconing-Standardwerte: Slow rate 10 min, Fast rate 60 s, Low/High speed 5/60 km/h, Turn angle 25°, Turn slope 255 (Grad·km/h) und Turn time 30 s. Es gibt keine zusätzliche feste 30-Sekunden-Mindestpause; Geschwindigkeitsintervalle folgen der klassischen Kurve `Fast rate × High speed ÷ aktuelle Geschwindigkeit`, begrenzt durch Slow/Fast rate. Kursänderungsbaken beachten den einstellbaren Turn-Time-Wert. Die Kursänderungsschwelle ist `Turn angle + Turn slope ÷ Geschwindigkeit` und wird auf 120° begrenzt. Beaconing benötigt eine gültige Positionsquelle: aktuellen GPS-Fix oder gültige manuelle Koordinaten.
 
