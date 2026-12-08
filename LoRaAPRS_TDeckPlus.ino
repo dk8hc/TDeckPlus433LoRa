@@ -73,7 +73,6 @@ static const char APRS_PATH[] = "WIDE1-1";
 static const uint32_t BEACON_INTERVAL_MS = 180000;
 static const uint32_t DISPLAY_IDLE_TIMEOUT_MS = 60000;
 static const uint32_t GPS_STALE_MS = 120000;
-static const uint32_t SMART_BEACON_MIN_GAP_MS = 30000;
 static const uint32_t PAGE_CHANGE_DEBOUNCE_MS = 650;
 static const uint8_t FIRST_SYMBOL_PRESET = 12;
 static const uint8_t WIFI_MODE_SETTING = 19;
@@ -1135,13 +1134,12 @@ void serviceBeaconing() {
       seconds = constrain(seconds, (float)smartFastRateSec, (float)smartSlowRateMin * 60.0f);
       intervalMs = (uint32_t)(seconds * 1000.0f);
     }
-    if (intervalMs < SMART_BEACON_MIN_GAP_MS) intervalMs = SMART_BEACON_MIN_GAP_MS;
-
     if (speedKmh > smartLowSpeedKmh && gps.course.isValid() && gps.course.age() < 10000 && lastBeaconCourseValid) {
       float threshold = smartTurnAngleDeg + (float)smartTurnSlope / speedKmh;
       if (threshold > 120.0f) threshold = 120.0f;
       float change = normalizeAngleDifference((float)gps.course.deg(), lastBeaconCourseDeg);
-      uint32_t turnMinimumMs = max(SMART_BEACON_MIN_GAP_MS, (uint32_t)smartTurnTimeSec * 1000UL);
+      // Keep the configured SmartBeaconing turn time, without an extra fixed 30-second floor.
+      uint32_t turnMinimumMs = (uint32_t)smartTurnTimeSec * 1000UL;
       turnBeacon = change >= threshold && (now - lastBeacon >= turnMinimumMs);
     }
   }
