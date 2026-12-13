@@ -73,3 +73,43 @@ Hardware pin assignments follow the [LILYGO T-Deck Plus documentation](https://w
 ## General notes
 
 This code was created with the ChatGPT Codex application from my specifications. It may contain errors; use it at your own risk.
+
+## Deutsche Fassung
+
+Der Arduino-IDE-Sketch für das LILYGO T-Deck Plus bietet sieben Displayseiten, LoRa-APRS-Nachrichten, eine lokale Rasterkarte sowie Stationsentfernung und -richtung.
+
+### Funktionen
+
+- **Stationen:** Rufzeichen, Koordinaten, Entfernung in km und Peilung in Grad (Nord = 0°, Ost = 90°). Die zuletzt gehörte Station steht oben. Bis zu 50 Stationen werden mit Position und Empfangszeit auf der SD-Karte gespeichert.
+- **Stationsdetails und Karte:** Station auf Seite 1 auswählen, Trackball drücken, um Bakentext und Statustext zu sehen. Seite 2 zeigt eine nach Norden ausgerichtete Rasterkarte. Mit GPS-Fix wird der eigene Standort markiert und die Karte darauf zentriert.
+- **Nachrichten:** Seite 3 zeigt empfangene und gesendete Nachrichten. Neue Nachrichten können an ein beliebiges Rufzeichen geschrieben werden; beim Antworten wird das Rufzeichen der ausgewählten Nachricht übernommen. Empfangene Nachrichten an das eigene Rufzeichen und ihre Empfangszeiten werden auf SD archiviert (bis zu 200). APRS-ACKs werden automatisch gesendet. Nachrichten-IDs bleiben im Funkpaket, werden in der lesbaren Anzeige aber ausgeblendet.
+- Bei einer empfangenen Nachricht ertönt über den I2S-Lautsprecher ein 500-ms-Piep mit 1750 Hz. Der Nachrichtenton ist in den Einstellungen und auf der Webseite schaltbar.
+- **Sprache:** Die erste Einstellung auf Seite 4 „Optionen“ schaltet zwischen **Deutsch** und **English** um. Die Wahl wird dauerhaft in Preferences gespeichert und nach einem Neustart wiederhergestellt. Display, Webseite und Statusmeldungen der seriellen Konsole folgen der Auswahl. GPS-Rohdaten und APRS-Pakete behalten ihr Originalformat. Bereits englische Begriffe wie **Drivemode** bleiben unverändert. Im englischen Modus heißt die Akkuanzeige oben auf dem Display **Accu**.
+- **Positionsquelle:** Auf Seite 4 zwischen GPS und Manuell wechseln. Bei manueller Position Latitude und Longitude als Dezimalgrad mit Punkt eingeben, zum Beispiel `52.312429` und `9.652095`. Der manuelle Modus pausiert den GPS-UART-Empfang. Baken, Entfernungen, Karte und APRS-IS verwenden dann die eingegebenen Koordinaten.
+- **Akku:** Ladezustand und Spannung werden über den Akku-ADC an GPIO4 geschätzt. **Akku im Status** schaltet die Akkuangabe in APRS-Statusmeldungen ein oder aus. **Status Intervall** legt fest, nach wie vielen Positionsbaken ein APRS-Status gesendet wird (1 bis 100, Standard: 10). Unter 25 % sinkt der CPU-Takt auf 80 MHz; oberhalb von 30 % steigt er wieder auf 160 MHz.
+- **SmartBeaconing:** Standardmäßig aktiv; die Bakeintervalle richten sich nach Geschwindigkeit und Kursänderung. Auf Seite 4 schaltbar, Parameter auf Seite 5 einstellbar. Bei deaktiviertem SmartBeaconing gilt ein Festintervall von drei Minuten.
+- **Positionsgenauigkeit:** Auf Seite 5 Geschwindigkeit und Höhe unabhängig ein- oder ausschalten. Die Positionsgenauigkeit bietet fünf APRS-Mehrdeutigkeitsstufen von `DD° MM.mm'` bis `DD°`. Geschwindigkeit wird als Kurs/Geschwindigkeit in Knoten, Höhe als `/A=`-Angabe in Fuß übertragen, sofern aktuelle GPS-Werte verfügbar sind.
+- **Wireless:** Auf Seite 4 Client, AP, Aus oder Bluetooth wählen. SSID und Passwort gelten für WLAN. BLE-KISS stellt das T-Deck als TNC bereit und schaltet WLAN/Webserver ab. Der sechsstellige BLE-Kopplungs-PIN steht im Display unter dem Wireless-Modus. WLAN und Bluetooth sind nie gleichzeitig aktiv.
+- **APRS-IS:** Benötigt Wireless-Modus **Client**. Auf Seite 4 ein- und ausschaltbar; auf Seite 5 Server, Passcode, Radius (1–100 km), **Bake auch senden** und **RX-Gate** einstellen. Standardserver: `rotate.aprs2.net`, Port 14580. RX-Gate ist standardmäßig aktiv und leitet empfangene Pakete mit `qAR` weiter. Das Senden eigener Baken an APRS-IS ist optional und standardmäßig aus; LoRa-Baken werden davon nicht beeinflusst. Ohne Passcode ist nur Empfang möglich. Die Verbindung verwendet unverschlüsseltes TCP.
+- **Webseite:** Zeigt empfangene Stationen, Koordinaten, Entfernung, Peilung und eine dynamische Rasterkarte. Nachrichten können dort gelesen, gelöscht, neu erstellt und beantwortet werden. Die Webansicht übernimmt die am Gerät eingestellte Sprache. Bei aktivem WLAN die angezeigte IP öffnen; die Standardadresse im AP-Modus ist `http://192.168.4.1/`.
+- **Drivemode (Seite 7):** Nur auf dem T-Deck. Zeigt Geschwindigkeit, GPS-Kurs mit Kompassrose und GPS-Uhrzeit in UTC. Ein mindestens einsekündiger Druck auf `T` schaltet das 60-Sekunden-Display-Timeout auf dieser Seite vorübergehend aus. Beim Verlassen der Seite und nach einem Neustart ist das Timeout wieder aktiv.
+- **SD-Archive:** `/aprs_rx.bin` speichert Nachrichten in festen 124-Byte-Binärdatensätzen; `/aprs_stations.bin` speichert Stationen in festen 41-Byte-Binärdatensätzen. Beide Dateien sind keine CSV- oder Textdateien. Zeitstempel sind UTC und stammen aus GPS-Datum und GPS-Uhrzeit; ohne gültige GPS-Zeit bleibt der Zeitstempel unbekannt. Stationen und Nachrichten lassen sich auf dem Gerät und in der Webseite löschen.
+
+### Bedienung
+
+- Trackball **links/rechts** wechselt zwischen Stationen, Rasterkarte, Nachrichten, Optionen, Details, Log und Drivemode. **Hoch/runter** bewegt die Auswahl.
+- Auf Seite 1 öffnet ein Trackball-Klick die Details der ausgewählten Station. Ein weiterer Klick oder Backspace führt zurück zur Liste. Ein zwei Sekunden langer Trackball-Druck sendet eine manuelle Positionsbake; danach erscheint kurz „Bake gesendet“.
+- Auf Seite 3 mit Trackball-Klick oder `r` auf eine Nachricht antworten. Das Rufzeichen wird übernommen; Antworttext eingeben und Enter drücken. Mit `m` oder Enter eine Nachricht an ein neues Rufzeichen beginnen.
+- **Seite 4 – Optionen:** Die Sprache steht ganz oben. Die Wahl **Deutsch / English** mit Enter oder Trackball-Klick umschalten. Danach folgen Rufzeichen, Symbol, Kommentar, Status, Akkuoptionen und Statusintervall, Positionsquelle und Koordinaten, SmartBeaconing sowie Wireless- und weitere Optionen. Die Tastensperre lässt sich auf Aus, 10, 20, 30 oder 60 Sekunden stellen. Zum Entsperren bei aktiver Sperre zuerst `A`, dann innerhalb von fünf Sekunden `L` drücken.
+- **Seite 5 – Details:** SmartBeaconing-Parameter, APRS-Symbol-Schnellauswahl, Positionsgenauigkeit und APRS-IS-Einstellungen. Zahlenwerte mit der Tastatur ersetzen; Enter speichert, Backspace löscht. Klick/Enter übernimmt ein Symbol oder eine Positionsoption.
+- Die Tastaturbeleuchtung geht fünf Sekunden nach der letzten Taste aus. Die Displaybeleuchtung schaltet sich nach 60 Sekunden ohne Aktion aus und bei Eingabe oder empfangenen LoRa-Paketen wieder ein.
+- Im seriellen Monitor mit 115200 Baud: `gps` zeigt den GNSS-Status samt Parserzählern, `gpsraw` schaltet NMEA-Rohdaten um, `b` sendet eine Bake und `m RUFZEICHEN-SSID Nachricht` sendet eine Nachricht. `p` und `roh` sind Kurz-Aliase; `?` zeigt die Hilfe.
+
+### Arduino IDE und Hardware
+
+1. Espressif-ESP32-Boardpaket sowie **RadioLib 8.x**, **TinyGPSPlus** und **TFT_eSPI** installieren. `Wire`, `Preferences` und BLE sind im ESP32-Boardpaket enthalten.
+2. `LoRaAPRS_TDeckPlus.ino`, `tft_setup.h` und `web_page.h` gemeinsam in denselben Sketch-Ordner kopieren und die `.ino`-Datei öffnen.
+3. Als Board **ESP32S3 Dev Module** wählen. Empfohlene Werkzeugeinstellungen: **Flash Size: 16MB (128Mb)**, **PSRAM: OPI PSRAM**, **Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS)**, **USB CDC On Boot: Enabled** und **USB Mode: Hardware CDC and JTAG**. Der Sketch stellt den CPU-Takt beim Start auf 160 MHz.
+4. LoRa-Frequenz und Modemparameter passend zu den Gegenstellen und örtlichen Funkregeln konfigurieren. Der Standardwert 433.775 MHz ist keine allgemeine Frequenzfreigabe.
+
+Der Sketch sendet TNC2-APRS-Text mit dem RadioLib-Header für APRS-over-LoRa (`3C FF 01`). Er ist nicht mit klassischem AX.25/AFSK auf 144,800 MHz kompatibel. Die Pinbelegung folgt der [LILYGO T-Deck Plus-Dokumentation](https://wiki.lilygo.cc/products/t-deck-series/t-deck-plus/).
